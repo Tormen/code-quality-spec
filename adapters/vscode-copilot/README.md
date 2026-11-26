@@ -8,8 +8,9 @@ README are written by hand.
 
 ## Install for every workspace (the usual choice)
 
-1. User settings: `chat.instructionsFilesLocations` -> add the absolute
-   path of `<checkout>/adapters/vscode-copilot/user-profile`, value `true`.
+1. User settings: `chat.instructionsFilesLocations` -> add the `~/`-relative
+   path of `<checkout>/adapters/vscode-copilot/user-profile` (starting with
+   `~/`; VS Code refuses a leading `/`), value `true`.
    Nothing is copied; a `git pull` or a re-render updates every session.
 2. Confirm `github.copilot.chat.codeGeneration.useInstructionFiles` is on
    (the default).
