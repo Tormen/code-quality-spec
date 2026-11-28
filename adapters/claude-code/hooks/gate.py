@@ -8,7 +8,9 @@ gate that refuses exits 2 with the reason on standard error; everything
 else exits 0. Only what is never right is refused (a GNU-only flag in a
 shell script written for BSD userland, a secret literal in a command, a
 mutable default in a Python signature, `sudo`, a forced push, a long
-command piped straight into tail/head/grep without a capture); the
+command piped straight into tail/head/grep without a capture, a whole
+`--run-tests` suite, a CPU burner or the same tests run again in a loop
+-- the last two also in a shell script written to run them); the
 post-write gate is advisory: it runs the linters it finds and prints their
 findings as context.
 
@@ -75,9 +77,14 @@ BSD_FLAGS: list[tuple[str, re.Pattern[str]]] = [
 ]
 
 # A secret literal on a command line or in code that builds one.
+# A quoted value that is written out: a double-quoted one opening with `$` is a variable, no literal.
+_LITERAL = r"""(?:'[^'\s]{4,}'|"(?!\$)[^"\s]{4,}")"""
+# A short flag takes a password only in the commands named here: `-p` and `-w` alone are mkdir's, cp's, test's.
+_SHORT_FLAG = r"(?:(?:mysql\w*|mariadb[\w-]*|sshpass)\b[^\n;&|]*?\s-p|security\b[^\n;&|]*?\s-w)"
 SECRET_LITERALS: list[tuple[str, re.Pattern[str]]] = [
-    ("password literal", re.compile(r"(?i)(--?password|-p|--pass|-w)\s*[= ]?\s*['\"][^'\"\s]{4,}['\"]")),
-    ("password=literal", re.compile(r"(?i)(password|passwd|pwd)\s*=\s*['\"][^'\"\s]{4,}['\"]")),
+    ("password literal", re.compile(rf"(?i)(?<![\w-])(--?password|--pass)[= \t]*{_LITERAL}")),
+    ("password literal", re.compile(rf"(?<![\w-]){_SHORT_FLAG}[ \t]*{_LITERAL}")),
+    ("password=literal", re.compile(rf"(?i)(password|passwd|pwd)\s*=\s*{_LITERAL}")),
     ("token/key literal", re.compile(r"(?i)(api[_-]?key|token|secret)\s*=\s*['\"][A-Za-z0-9_\-]{16,}['\"]")),
     ("user:password in URL", re.compile(r"://[^/\s:@]+:[^/\s@]{4,}@")),
 ]
@@ -114,6 +121,37 @@ FORCED_PUSH = re.compile(r"\bgit\b[^\n;&|]*\bpush\b[^\n;&|]*(\s--force(-with-lea
 LONG_CMD = re.compile(r"(--run-tests|\bpytest\b|\bmake\b|\bnpm\s+test\b|\bcargo\s+(test|build)\b|\btox\b)")
 STRAIGHT_PIPE = re.compile(r"\|\s*(tail|head|grep)\b")
 CAPTURE = re.compile(r"\btee\b|(?<![\d&])>>?\s*(?!&)\S")  # a redirect to a FILE; `2>&1` is not a capture
+# a whole suite: `--run-tests` with no filter after it. Bounded, so no whole suite: `--changed` (what a change
+# touched), `--titles <FILE>` (exactly the tests listed) and `--list` (no test runs) -- a commit gate that picks
+# a tool's tests for it calls the last two
+FULL_SUITE = re.compile(r"--run-tests(?=\s*($|[;&|>)\n]|\d>|-(?!-(changed|titles|list)\b)))")
+# load on the machine: a CPU burner, or the same tests run again and again in a loop
+BURNER = re.compile(r"\byes\s*>\s*/dev/null|\bstress(-ng)?\s")
+# a loop with `--run-tests` in its condition or its body, up to its own `done`: one that closed before the
+# suite does not hold it (so a loop nested before the suite, inside another, hides the outer one)
+_IN_LOOP = r"(?:(?!\bdone\b)[\s\S])*?"
+SUITE_LOOP = re.compile(r"(?m)(?:^|[;&|(])\s*(?P<head>(?:while|until|for)\b[^\n;]*)" + _IN_LOOP
+                        + r"--run-tests[ \t]*(?P<filter>\S*)" + _IN_LOOP + r"\bdone\b")
+_FOR_WORDS = re.compile(r"for\s+(?P<var>\w+)\s+in\s+(?P<words>.*)")
+
+
+def loads_machine(text: str) -> bool:
+    """True for a CPU burner and for a loop that runs the same tests again.
+
+    One loop is no repeat: a `for` whose variable is the suite's filter
+    and whose words, written out, all differ -- each pass runs other tests.
+    """
+    if BURNER.search(text):
+        return True
+    for loop in SUITE_LOOP.finditer(text):
+        head = _FOR_WORDS.match(loop["head"])
+        words = head["words"].split() if head else []
+        per_filter = (head is not None and "$" not in head["words"] and len(set(words)) == len(words) > 0
+                      and re.search(r"\$\{?" + head["var"] + r"\b", loop["filter"]) is not None)
+        if not per_filter:
+            return True
+    return False
+
 
 SHELL_SUFFIXES = {".sh", ".bash", ".dash", ".zsh"}
 SHEBANG_SHELL = re.compile(r"^#!\s*\S*/(env\s+)?(sh|dash|bash|zsh|ksh)\b")
@@ -159,6 +197,8 @@ def check_write(path: str, text: str, on_disk: str = "") -> list[Finding]:
                 out.append(Finding("shell mechanics (BSD userland)", f"{name}: `{m.group(0).strip()}`"))
     if shell and "sudo" not in skip and SUDO.search(text):
         out.append(Finding("sudo", "a script of yours must not call sudo; run the privileged command and say it needs root"))
+    if shell:
+        out += check_tests(text, skip)
     if "secret" not in skip:
         for name, pat in SECRET_LITERALS:
             m = pat.search(text)
@@ -171,9 +211,23 @@ def check_write(path: str, text: str, on_disk: str = "") -> list[Finding]:
     return out
 
 
+def check_tests(text: str, skip: set[str]) -> list[Finding]:
+    """A command, or a shell script the agent writes to run: the tests the change touches, never the whole
+    suite (the deployment gate runs that), and no load on the machine unless the user said yes in chat."""
+    out: list[Finding] = []
+    if "full-suite" not in skip and FULL_SUITE.search(text):
+        out.append(Finding("full suite", "run only the tests the change touches (`--run-tests <filter>` or `--changed`); "
+                                         "the full suite is the deployment gate's -- `# gate:allow full-suite` only "
+                                         "where the user asked for it"))
+    if "load" not in skip and loads_machine(text):
+        out.append(Finding("load", "a CPU burner or the same tests in a loop load the user's machine: ask in chat first; "
+                                   "after their yes, `# gate:allow load` in the command"))
+    return out
+
+
 def check_bash(command: str) -> list[Finding]:
     """pre-bash: what a command the agent runs must not be."""
-    out: list[Finding] = []
+    out: list[Finding] = check_tests(command, allowed(command))
     if SUDO.search(command):
         out.append(Finding("sudo", "never run sudo; hand the command over, or write a rollout step"))
     if FORCED_PUSH.search(command):
@@ -350,6 +404,37 @@ def t_secret_literals_refused_anywhere() -> None:
     assert not check_write("conf.py", "password = os.environ['PW']\n")
 
 
+def t_secret_is_a_literal_on_a_password_flag() -> None:
+    # the real lines, each an Edit of a dash script that was refused (sh/my-bb, 2026-11-28)
+    assert not check_write("my-bb", '#!/bin/dash\nmkdir -p "$WINDOW_DIR"\n'), "-p is mkdir's, and a variable is no literal"
+    assert not check_write("my-bb", '#!/bin/dash\n[ -w "$_iw_logdir" ] || err 00012 "log folder not writable"\n'), "-w is test's"
+    assert not check_bash('cp -p "report.txt" /tmp/'), "-p is cp's, whatever is quoted after it"
+    assert not check_bash('tool --password "$PW"'), "a quoted variable is no literal"
+    assert not check_write("run.sh", 'PASSWORD="$1"\n')
+    assert check_bash('mysql -p"secret" db'), "mysql's -p takes the password"
+    assert check_bash("sshpass -p 'hunter22' ssh host")
+    assert check_bash("security add-generic-password -a me -s svc -w 'hunter22'")
+    assert check_bash("tool --password 'hunter22'")
+    assert check_bash("tool --password='hunter22'")
+
+
+def t_loop_over_different_filters_is_no_load() -> None:
+    def load(script: str) -> bool:
+        return any(f.check == "load" for f in check_write("run.sh", "#!/bin/dash\n" + script))
+
+    # the real case (sh/my-bb, 2026-11-28): five filtered runs, no repeat, no full suite
+    per_filter = 'for f in window conditions agent healthy version; do\n  ./my-bb --run-tests "$f" > "/tmp/bb-$f.log" 2>&1\ndone\n'
+    assert not check_write("run.sh", "#!/bin/dash\n" + per_filter), "one run per different filter"
+    assert load('for i in 1 2 3; do\n  ./my-bb --run-tests window > "/tmp/bb-$i.log" 2>&1\ndone\n'), "one filter, repeated"
+    assert load('for f in window window window; do\n  ./my-bb --run-tests "$f" > /tmp/bb.log 2>&1\ndone\n'), "the same word again"
+    assert load('for f in $FILTERS; do\n  ./my-bb --run-tests "$f" > /tmp/bb.log 2>&1\ndone\n'), "words nobody can read here"
+    assert load('while :; do\n  ./my-bb --run-tests "$f" > /tmp/bb.log 2>&1\ndone\n')
+    around = 'for d in a b; do mkdir "$d"; done\n./my-bb --run-tests window > /tmp/bb.log 2>&1\nfor d in a b; do rmdir "$d"; done\n'
+    assert not load(around), "a suite between two loops runs once"
+    assert load('until ./my-bb --run-tests window > /tmp/bb.log 2>&1; do :; done\n'), "a retry loop: the suite is its condition"
+    assert load('for d in a b; do mkdir "$d"; done\nwhile :; do ./my-bb --run-tests window > /tmp/bb.log 2>&1; done\n')
+
+
 def t_mutable_default_python_only() -> None:
     assert check_write("a.py", "def f(x, items=[]):\n    pass\n")
     assert check_write("a.py", "def f(x: int, m: dict[str, int] = {}) -> None: ...\n")
@@ -371,10 +456,32 @@ def t_sudo_and_forced_push() -> None:
 
 
 def t_long_command_needs_capture() -> None:
-    assert check_bash("./tool --run-tests 2>&1 | tail -n 2")
-    assert not check_bash("./tool --run-tests > /tmp/t.log 2>&1; tail -n 2 /tmp/t.log")
-    assert not check_bash("./tool --run-tests 2>&1 | tee /tmp/t.log | tail -n 2")
+    assert check_bash("./tool --run-tests x 2>&1 | tail -n 2")
+    assert not check_bash("./tool --run-tests x > /tmp/t.log 2>&1; tail -n 2 /tmp/t.log")
+    assert not check_bash("./tool --run-tests x 2>&1 | tee /tmp/t.log | tail -n 2")
     assert not check_bash("ls | head -n 3")
+
+
+def t_tests_at_the_right_size() -> None:
+    full = "full suite"
+    assert any(f.check == full for f in check_bash("./tool --run-tests > /tmp/t.log 2>&1")), "no filter: refused"
+    assert any(f.check == full for f in check_bash("./tool --run-tests"))
+    assert any(f.check == full for f in check_bash("./tool --run-tests 2>&1 | tee /tmp/t.log"))
+    assert any(f.check == full for f in check_bash("./tool --run-tests -V > /tmp/t.log"))
+    assert not check_bash('./tool --run-tests "a stale lock" > /tmp/t.log 2>&1')
+    assert not check_bash("./tool --run-tests --changed > /tmp/t.log 2>&1"), "--changed is a filter"
+    assert not check_bash("./tool --run-tests --titles /tmp/t.txt > /tmp/t.log 2>&1"), "--titles runs the listed"
+    assert not check_bash("./tool --run-tests --list > /tmp/t.log 2>&1"), "--list runs no test"
+    assert any(f.check == full for f in check_bash("./tool --run-tests --listing > /tmp/t.log")), "a word, not a prefix"
+    assert not check_bash("./tool --run-tests > /tmp/t.log 2>&1 # gate:allow full-suite"), "asked for"
+    assert not check_bash("git commit -m 'Test: --run-tests filtered, 8 passed'"), "prose naming the flag"
+    loop = "#!/bin/dash\nk=1\nwhile [ $k -le 3 ]; do\n  ./tool --run-tests 'x' > /tmp/$k.log 2>&1\n  k=$((k + 1))\ndone\n"
+    assert any(f.check == "load" for f in check_write("load.sh", loop)), "a suite in a loop, in a script"
+    assert any(f.check == "load" for f in check_write("load.sh", "#!/bin/dash\nyes > /dev/null &\n")), "a burner"
+    assert any(f.check == "load" for f in check_bash("for i in 1 2 3; do ./tool --run-tests x > /tmp/$i; done"))
+    assert not check_write("load.sh", "# gate:allow load\n" + loop), "after the user's yes"
+    assert not check_bash("yes | ./tool --install"), "yes answering prompts is no burner"
+    assert not check_write("notes.md", loop.split("\n", 1)[1]), "prose is not a script"
 
 
 def t_hook_input_parsing() -> None:
@@ -414,9 +521,12 @@ TESTS: list[tuple[str, Callable[[], None]]] = [
     ("bsd flags in shell only", t_bsd_flags_in_shell_only),
     ("allow token exempts one check", t_allow_token_exempts_one_check),
     ("secret literals refused anywhere", t_secret_literals_refused_anywhere),
+    ("secret is a literal on a password flag", t_secret_is_a_literal_on_a_password_flag),
+    ("loop over different filters is no load", t_loop_over_different_filters_is_no_load),
     ("mutable default python only", t_mutable_default_python_only),
     ("sudo and forced push", t_sudo_and_forced_push),
     ("long command needs capture", t_long_command_needs_capture),
+    ("tests at the right size", t_tests_at_the_right_size),
     ("hook input parsing", t_hook_input_parsing),
     ("markdown repeats whole file", t_markdown_repeats_whole_file),
     ("post-write is advisory", t_post_write_is_advisory),
