@@ -73,6 +73,7 @@ BSD_FLAGS: list[tuple[str, re.Pattern[str]]] = [
     ("xargs -r", re.compile(r"\bxargs\s+(-\w*\s+)*-r\b")),
     ("date -d", re.compile(r"\bdate\s+(-\w*\s+)*-d\b")),
     ("find -printf", re.compile(r"\bfind\b[^\n|;]*\s-printf\b")),
+    ("find -newermt @epoch (use a reference file and -newer)", re.compile(r"""\bfind\b[^\n|;]*\s-newer[aBcm]t\s+["']?@""")),
     ("stat -c", re.compile(r"\bstat\s+(-\w*\s+)*-c\b")),
 ]
 
@@ -387,6 +388,16 @@ def t_bsd_flags_in_shell_only() -> None:
     assert not check_write("tool", "#!/usr/bin/env dash\nsed -E 's/a/b/' f\n")
 
 
+def t_find_newer_epoch_is_gnu_only() -> None:
+    # BSD find: "Can't parse date/time: @1796037337", rc 1 -- a date it parses, an epoch it does not
+    assert check_write("cmd.sh", '#!/bin/dash\nfind "$dir" -type f -newermt @1796037337\n'), "an epoch after -newermt"
+    assert check_write("cmd.sh", '#!/bin/dash\nfind "$dir" -newermt "@$since" -print\n'), "the epoch in a variable"
+    assert check_write("cmd.sh", "#!/bin/dash\nfind . -name '*.log' -newerat '@1796037337'\n"), "every -newerXt"
+    assert not check_write("cmd.sh", '#!/bin/dash\ntouch -t 202611301200 "$ref"\nfind "$dir" -newer "$ref"\n')
+    assert not check_write("cmd.sh", "#!/bin/dash\nfind . -newermt '2026-11-30 12:00:00'\n"), "a date BSD find parses"
+    assert not check_write("cmd.sh", '#!/bin/dash\nfind . -name x | grep -e "-newermt @"\n'), "another command's words"
+
+
 def t_allow_token_exempts_one_check() -> None:
     fixture = "# gate:allow secret\nSAMPLE = \"password = 'hunter22'\"\n"
     assert not check_write("test_x.py", fixture)
@@ -519,6 +530,7 @@ def t_post_write_is_advisory() -> None:
 
 TESTS: list[tuple[str, Callable[[], None]]] = [
     ("bsd flags in shell only", t_bsd_flags_in_shell_only),
+    ("find newer epoch is gnu only", t_find_newer_epoch_is_gnu_only),
     ("allow token exempts one check", t_allow_token_exempts_one_check),
     ("secret literals refused anywhere", t_secret_literals_refused_anywhere),
     ("secret is a literal on a password flag", t_secret_is_a_literal_on_a_password_flag),
