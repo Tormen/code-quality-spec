@@ -63,19 +63,710 @@ class Finding:
     what: str
 
 
-# --- patterns ---------------------------------------------------------------
+# --- shell command parsing & checks -------------------------------------------
 
-# GNU-only flags that fail on BSD userland (macOS). Checked in shell files only.
-BSD_FLAGS: list[tuple[str, re.Pattern[str]]] = [
-    ("head/tail -N (use -n N)", re.compile(r"\b(head|tail)\s+-\d+\b")),
-    ("sed -r (use -E)", re.compile(r"\bsed\s+(-\w*\s+)*-r\b")),
-    ("grep -P (use -E)", re.compile(r"\bgrep\s+(-\w*\s+)*-P\b")),
-    ("xargs -r", re.compile(r"\bxargs\s+(-\w*\s+)*-r\b")),
-    ("date -d", re.compile(r"\bdate\s+(-\w*\s+)*-d\b")),
-    ("find -printf", re.compile(r"\bfind\b[^\n|;]*\s-printf\b")),
-    ("find -newermt @epoch (use a reference file and -newer)", re.compile(r"""\bfind\b[^\n|;]*\s-newer[aBcm]t\s+["']?@""")),
-    ("stat -c", re.compile(r"\bstat\s+(-\w*\s+)*-c\b")),
-]
+_SHELL_INTERPRETERS = frozenset({"sh", "dash", "bash", "zsh", "ksh"})
+_DATA_COMMANDS = frozenset({"grep", "egrep", "fgrep", "rg", "sed", "awk", "gawk", "mawk", "nawk", "echo", "printf"})
+_IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_FD_REDIR_RE = re.compile(r"\d+(?:<<-?|<<<|>>|>\|?|<>|<&|>&|<)")
+_WORD_BOUNDARY_CHARS = frozenset(" \t\n\r;&|<>()")
+
+
+@dataclass(frozen=True)
+class Token:
+    """One shell word: unquoted value, raw source slice, and whether quoted."""
+
+    text: str
+    raw: str
+    quoted: bool
+
+
+@dataclass(frozen=True)
+class LoopFrame:
+    """An enclosing for/while/until loop."""
+
+    kind: str
+    var: str
+    words: tuple[Token, ...]
+
+
+@dataclass(frozen=True)
+class SimpleCmd:
+    """One parsed simple command with its assignments, redirects, and enclosing loops."""
+
+    assigns: tuple[Token, ...]
+    words: tuple[Token, ...]
+    redirects: tuple[tuple[str, str], ...]
+    loops: tuple[LoopFrame, ...]
+
+
+@dataclass(frozen=True)
+class Pipeline:
+    """Simple commands connected by `|` or `|&`."""
+
+    cmds: tuple[SimpleCmd, ...]
+
+
+class _ShellParser:
+    """Linear-time POSIX-subset shell parser that separates calls from comments, heredocs, and data."""
+
+    def __init__(self, src: str, loops: list[LoopFrame], out: list[Pipeline]) -> None:
+        self.src = src
+        self.n = len(src)
+        self.i = 0
+        self.loops = loops
+        self.out = out
+        self.pending_heredocs: list[tuple[str, bool, list[Token]]] = []
+
+    def parse(self) -> None:
+        self._parse_stream(stop_at_rparen=False)
+
+    def _skip_hws(self) -> None:
+        while self.i < self.n:
+            c = self.src[self.i]
+            if c in " \t":
+                self.i += 1
+            elif c == "\\" and self.i + 1 < self.n and self.src[self.i + 1] == "\n":
+                self.i += 2
+            else:
+                break
+
+    def _skip_comment(self) -> None:
+        if self.i < self.n and self.src[self.i] == "#":
+            nl = self.src.find("\n", self.i)
+            self.i = self.n if nl == -1 else nl
+
+    def _consume_newline(self) -> None:
+        if self.i < self.n and self.src[self.i] == "\n":
+            self.i += 1
+        if not self.pending_heredocs:
+            return
+        pending = self.pending_heredocs
+        self.pending_heredocs = []
+        for delim, strip_tabs, owner_words in pending:
+            body_start = self.i
+            body_end = self.i
+            while self.i < self.n:
+                nl = self.src.find("\n", self.i)
+                line_end = self.n if nl == -1 else nl
+                line = self.src[self.i:line_end]
+                check_line = line.lstrip("\t") if strip_tabs else line
+                body_end = self.i
+                self.i = self.n if nl == -1 else nl + 1
+                if check_line == delim:
+                    break
+            else:
+                body_end = self.n
+            if owner_words and Path(owner_words[0].text).name in _SHELL_INTERPRETERS:
+                _ShellParser(self.src[body_start:body_end], list(self.loops), self.out).parse()
+
+    def _skip_arith(self) -> str:
+        # Enter on `((` or `$((`; consume balanced double-parens.
+        start = self.i
+        if self.src[self.i:self.i + 3] == "$((":
+            self.i += 3
+        else:
+            self.i += 2
+        depth = 2
+        while self.i < self.n and depth > 0:
+            c = self.src[self.i]
+            if c == "\\" and self.i + 1 < self.n:
+                self.i += 2
+            elif c == "'":
+                end = self.src.find("'", self.i + 1)
+                self.i = self.n if end == -1 else end + 1
+            elif c == '"':
+                self.i += 1
+                while self.i < self.n and self.src[self.i] != '"':
+                    if self.src[self.i] == "\\" and self.i + 1 < self.n:
+                        self.i += 2
+                    else:
+                        self.i += 1
+                if self.i < self.n:
+                    self.i += 1
+            elif c == "(":
+                depth += 1
+                self.i += 1
+            elif c == ")":
+                depth -= 1
+                self.i += 1
+            else:
+                self.i += 1
+        return self.src[start:self.i]
+
+    def _scan_param_exp(self) -> str:
+        # Enter on `${`; consume balanced braces and parse any nested `$(...)` or backticks.
+        start = self.i
+        self.i += 2
+        depth = 1
+        while self.i < self.n and depth > 0:
+            c = self.src[self.i]
+            if c == "\\" and self.i + 1 < self.n:
+                self.i += 2
+            elif c == "'":
+                end = self.src.find("'", self.i + 1)
+                self.i = self.n if end == -1 else end + 1
+            elif c == '"':
+                self._read_dquote_into([])
+            elif c == "$" and self.src[self.i:self.i + 3] == "$((":
+                self._skip_arith()
+            elif c == "$" and self.src[self.i:self.i + 2] == "$(":
+                self.i += 2
+                self._parse_stream(stop_at_rparen=True)
+            elif c == "$" and self.src[self.i:self.i + 2] == "${":
+                self._scan_param_exp()
+            elif c == "`":
+                self._scan_backtick(in_dquote=False)
+            elif c == "{":
+                depth += 1
+                self.i += 1
+            elif c == "}":
+                depth -= 1
+                self.i += 1
+            else:
+                self.i += 1
+        return self.src[start:self.i]
+
+    def _scan_backtick(self, *, in_dquote: bool) -> str:
+        start = self.i
+        self.i += 1
+        parts: list[str] = []
+        escapes = ('"', "\\", "$", "`") if in_dquote else ("\\", "$", "`")
+        while self.i < self.n:
+            c = self.src[self.i]
+            if c == "`":
+                self.i += 1
+                break
+            if c == "\\" and self.i + 1 < self.n:
+                nxt = self.src[self.i + 1]
+                if nxt == "\n":
+                    self.i += 2
+                    continue
+                if nxt in escapes:
+                    parts.append(nxt)
+                    self.i += 2
+                    continue
+            parts.append(c)
+            self.i += 1
+        _ShellParser("".join(parts), list(self.loops), self.out).parse()
+        return self.src[start:self.i]
+
+    def _read_dquote_into(self, parts: list[str]) -> None:
+        self.i += 1  # consume opening `"`
+        while self.i < self.n:
+            c = self.src[self.i]
+            if c == '"':
+                self.i += 1
+                break
+            if c == "\\":
+                if self.i + 1 < self.n:
+                    nxt = self.src[self.i + 1]
+                    if nxt == "\n":
+                        self.i += 2
+                    elif nxt in ('"', "\\", "$", "`"):
+                        parts.append(nxt)
+                        self.i += 2
+                    else:
+                        parts.append("\\" + nxt)
+                        self.i += 2
+                else:
+                    parts.append("\\")
+                    self.i += 1
+            elif c == "$":
+                if self.src[self.i:self.i + 3] == "$((":
+                    parts.append(self._skip_arith())
+                elif self.src[self.i:self.i + 2] == "$(":
+                    sub_start = self.i
+                    self.i += 2
+                    self._parse_stream(stop_at_rparen=True)
+                    parts.append(self.src[sub_start:self.i])
+                elif self.src[self.i:self.i + 2] == "${":
+                    parts.append(self._scan_param_exp())
+                else:
+                    parts.append("$")
+                    self.i += 1
+            elif c == "`":
+                parts.append(self._scan_backtick(in_dquote=True))
+            else:
+                j = self.i
+                while j < self.n and self.src[j] not in '"\\$`':
+                    j += 1
+                parts.append(self.src[self.i:j])
+                self.i = j
+
+    def _read_word(self) -> Token:
+        start = self.i
+        parts: list[str] = []
+        quoted = False
+        while self.i < self.n:
+            c = self.src[self.i]
+            if c in _WORD_BOUNDARY_CHARS:
+                break
+            if c == "\\":
+                if self.i + 1 < self.n and self.src[self.i + 1] == "\n":
+                    self.i += 2
+                    continue
+                if self.i + 1 < self.n:
+                    parts.append(self.src[self.i + 1])
+                    quoted = True
+                    self.i += 2
+                else:
+                    parts.append("\\")
+                    self.i += 1
+            elif c == "'":
+                quoted = True
+                self.i += 1
+                end = self.src.find("'", self.i)
+                if end == -1:
+                    parts.append(self.src[self.i:])
+                    self.i = self.n
+                else:
+                    parts.append(self.src[self.i:end])
+                    self.i = end + 1
+            elif c == '"':
+                quoted = True
+                self._read_dquote_into(parts)
+            elif c == "$":
+                if self.src[self.i:self.i + 2] == "$'":
+                    quoted = True
+                    self.i += 2
+                    while self.i < self.n and self.src[self.i] != "'":
+                        if self.src[self.i] == "\\" and self.i + 1 < self.n:
+                            parts.append(self.src[self.i:self.i + 2])
+                            self.i += 2
+                        else:
+                            parts.append(self.src[self.i])
+                            self.i += 1
+                    if self.i < self.n:
+                        self.i += 1
+                elif self.src[self.i:self.i + 3] == "$((":
+                    parts.append(self._skip_arith())
+                elif self.src[self.i:self.i + 2] == "$(":
+                    sub_start = self.i
+                    self.i += 2
+                    self._parse_stream(stop_at_rparen=True)
+                    parts.append(self.src[sub_start:self.i])
+                elif self.src[self.i:self.i + 2] == "${":
+                    parts.append(self._scan_param_exp())
+                else:
+                    parts.append("$")
+                    self.i += 1
+            elif c == "`":
+                parts.append(self._scan_backtick(in_dquote=False))
+            else:
+                j = self.i
+                while j < self.n and self.src[j] not in " \t\n\r;&|<>()\\'\"$`":
+                    j += 1
+                parts.append(self.src[self.i:j])
+                self.i = j
+        return Token("".join(parts), self.src[start:self.i], quoted)
+
+    def _read_op(self) -> str:
+        for op in (";;&", ";;", ";&", "&&", "||", "|&", "<<-", "<<<", "<<", "&>>", "&>", ">>", ">|", "<>", "<&", ">&"):
+            if self.src.startswith(op, self.i):
+                self.i += len(op)
+                return op
+        op = self.src[self.i]
+        self.i += 1
+        return op
+
+    def _read_redirect(self, fd: str, op: str, cur_words: list[Token], cur_redirects: list[tuple[str, str]]) -> None:
+        if op in ("<<", "<<-"):
+            self._skip_hws()
+            if self.i < self.n and self.src[self.i] not in "\n;&|<>()":
+                delim = self._read_word().text
+                self.pending_heredocs.append((delim, op == "<<-", cur_words))
+            return
+        if op in ("<&", ">&") and self.i < self.n and (self.src[self.i].isdigit() or self.src[self.i] == "-"):
+            j = self.i
+            while j < self.n and (self.src[j].isdigit() or self.src[j] == "-"):
+                j += 1
+            target = "&" + self.src[self.i:j]
+            self.i = j
+            cur_redirects.append((fd + op[0], target))
+            return
+        self._skip_hws()
+        target = ""
+        if self.i < self.n and self.src[self.i] not in "\n;&|<>()":
+            target = self._read_word().text
+        cur_redirects.append((fd + op, target))
+
+    def _parse_for_header(self) -> LoopFrame:
+        self._skip_hws()
+        if self.src[self.i:self.i + 2] == "((":
+            self._skip_arith()
+            return LoopFrame("for", "", ())
+        if self.i >= self.n or self.src[self.i] in "\n;&|<>()":
+            return LoopFrame("for", "", ())
+        var_tok = self._read_word()
+        self._skip_hws()
+        words: list[Token] = []
+        # Optional `in word...` up to `;`, `\n`, `&`, or `do`.
+        if self.src[self.i:self.i + 2] == "in" and (self.i + 2 >= self.n or self.src[self.i + 2] in " \t\n;&|"):
+            self.i += 2
+            while self.i < self.n:
+                self._skip_hws()
+                self._skip_comment()
+                if self.i >= self.n or self.src[self.i] in "\n;&|()":
+                    break
+                w = self._read_word()
+                if not w.quoted and w.text == "do":
+                    break
+                words.append(w)
+        return LoopFrame("for", var_tok.text, tuple(words))
+
+    def _parse_case_header(self) -> None:
+        self._skip_hws()
+        if self.i < self.n and self.src[self.i] not in "\n;&|<>()":
+            self._read_word()
+        while self.i < self.n:
+            self._skip_hws()
+            self._skip_comment()
+            if self.i >= self.n:
+                break
+            if self.src[self.i] == "\n":
+                self._consume_newline()
+                continue
+            if self.src[self.i] in ";&|<>()":
+                break
+            w = self._read_word()
+            if not w.quoted and w.text == "in":
+                break
+
+    def _parse_stream(self, *, stop_at_rparen: bool) -> None:
+        cur_assigns: list[Token] = []
+        cur_words: list[Token] = []
+        cur_redirects: list[tuple[str, str]] = []
+        pipe_cmds: list[SimpleCmd] = []
+        case_stack: list[str] = []
+        case_pat_has_tok = False
+        _lead_kw = frozenset({"if", "then", "elif", "else", "fi", "do", "!", "{", "}"})
+
+        def flush_cmd() -> None:
+            nonlocal cur_assigns, cur_words, cur_redirects
+            if not (cur_assigns or cur_words or cur_redirects):
+                return
+            cmd = SimpleCmd(tuple(cur_assigns), tuple(cur_words), tuple(cur_redirects), tuple(self.loops))
+            pipe_cmds.append(cmd)
+            cur_assigns = []
+            cur_words = []
+            cur_redirects = []
+            prog, args = effective_cmd(cmd.words)
+            if prog in _SHELL_INTERPRETERS:
+                script = _shell_c_arg(args)
+                if script is not None:
+                    _ShellParser(script, list(self.loops), self.out).parse()
+            elif prog == "eval":
+                eval_args = args[1:] if args and args[0].text == "--" else args
+                if eval_args:
+                    _ShellParser(" ".join(t.text for t in eval_args), list(self.loops), self.out).parse()
+
+        def flush_pipeline() -> None:
+            flush_cmd()
+            if pipe_cmds:
+                self.out.append(Pipeline(tuple(pipe_cmds)))
+                pipe_cmds.clear()
+
+        while self.i < self.n:
+            self._skip_hws()
+            self._skip_comment()
+            if self.i >= self.n:
+                break
+            c = self.src[self.i]
+            if case_stack and case_stack[-1] == "case_pattern":
+                if c == "\n":
+                    self._consume_newline()
+                    continue
+                if c == ")":
+                    self.i += 1
+                    case_stack[-1] = "case_body"
+                    case_pat_has_tok = False
+                    continue
+                if c in "(|":
+                    self.i += 1
+                    case_pat_has_tok = True
+                    continue
+                if c in ";&<>":
+                    self.i += 1
+                    continue
+                tok = self._read_word()
+                if not case_pat_has_tok and not tok.quoted and tok.text == "esac":
+                    case_stack.pop()
+                else:
+                    case_pat_has_tok = True
+                continue
+
+            if c == "\n":
+                in_open_pipe = bool(pipe_cmds) and not (cur_assigns or cur_words or cur_redirects)
+                if not in_open_pipe:
+                    flush_pipeline()
+                self._consume_newline()
+                continue
+
+            if stop_at_rparen and c == ")":
+                flush_pipeline()
+                self.i += 1
+                return
+
+            # Function definition `name()`
+            if c == "(" and len(cur_words) == 1 and not cur_assigns:
+                j = self.i + 1
+                while j < self.n and self.src[j] in " \t":
+                    j += 1
+                if j < self.n and self.src[j] == ")":
+                    self.i = j + 1
+                    cur_words.clear()
+                    continue
+
+            if c == "(" and self.src[self.i:self.i + 2] == "((":
+                flush_pipeline()
+                self._skip_arith()
+                continue
+
+            if c == "(":
+                flush_pipeline()
+                self.i += 1
+                self._parse_stream(stop_at_rparen=True)
+                continue
+
+            if c == ")":
+                flush_pipeline()
+                self.i += 1
+                continue
+
+            if c in ";&|":
+                op = self._read_op()
+                if op in ("|", "|&"):
+                    flush_cmd()
+                elif op in (";;", ";&", ";;&"):
+                    flush_pipeline()
+                    if case_stack:
+                        case_stack[-1] = "case_pattern"
+                        case_pat_has_tok = False
+                else:
+                    flush_pipeline()
+                continue
+
+            # FD-prefixed redirection like `2>&1` or `2>/dev/null`
+            if c.isdigit():
+                m_fd = _FD_REDIR_RE.match(self.src, self.i)
+                if m_fd:
+                    fd_end = self.i
+                    while self.src[fd_end].isdigit():
+                        fd_end += 1
+                    fd = self.src[self.i:fd_end]
+                    self.i = fd_end
+                    op = self._read_op()
+                    self._read_redirect(fd, op, cur_words, cur_redirects)
+                    continue
+
+            if c in "<>":
+                op = self._read_op()
+                self._read_redirect("", op, cur_words, cur_redirects)
+                continue
+
+            tok = self._read_word()
+            at_cmd_pos = not cur_words and not cur_assigns
+            if at_cmd_pos and not tok.quoted:
+                if tok.text in _lead_kw:
+                    continue
+                if tok.text == "function":
+                    self._skip_hws()
+                    if self.i < self.n and self.src[self.i] not in "\n;&|<>()":
+                        self._read_word()
+                        self._skip_hws()
+                        if self.src[self.i:self.i + 2] == "()":
+                            self.i += 2
+                    continue
+                if tok.text in ("while", "until"):
+                    self.loops.append(LoopFrame(tok.text, "", ()))
+                    continue
+                if tok.text == "for":
+                    self.loops.append(self._parse_for_header())
+                    continue
+                if tok.text == "done":
+                    if self.loops:
+                        self.loops.pop()
+                    continue
+                if tok.text == "case":
+                    self._parse_case_header()
+                    case_stack.append("case_pattern")
+                    case_pat_has_tok = False
+                    continue
+                if tok.text == "esac":
+                    if case_stack:
+                        case_stack.pop()
+                    continue
+
+            if not cur_words and "=" in tok.raw:
+                eq = tok.raw.find("=")
+                if eq > 0 and _IDENT_RE.fullmatch(tok.raw[:eq]):
+                    cur_assigns.append(tok)
+                    continue
+
+            cur_words.append(tok)
+
+        flush_pipeline()
+
+
+def parse_shell(text: str) -> list[Pipeline]:
+    """Parse shell commands and pipelines out of `text`, ignoring comments, heredoc data, and case patterns."""
+    out: list[Pipeline] = []
+    _ShellParser(text, [], out).parse()
+    return out
+
+
+def _shell_c_arg(args: tuple[Token, ...]) -> str | None:
+    i = 0
+    while i < len(args):
+        w = args[i].text
+        if w == "--":
+            break
+        if w in ("-o", "+o"):
+            i += 2
+            continue
+        if w.startswith("-") and not w.startswith("--"):
+            if "c" in w[1:]:
+                return args[i + 1].text if i + 1 < len(args) else None
+            i += 1
+            continue
+        break
+    return None
+
+
+def effective_cmd(words: tuple[Token, ...]) -> tuple[str, tuple[Token, ...]]:
+    """Unwrap `env`/`exec`/`nohup`/`time`/`nice`/`command` prefixes; return `(prog_name, args)`."""
+    i = 0
+    while i < len(words):
+        prog = Path(words[i].text).name
+        if prog in ("nohup", "time"):
+            i += 1
+            continue
+        if prog == "exec":
+            i += 1
+            while i < len(words) and words[i].text.startswith("-") and words[i].text != "--":
+                i += 2 if words[i].text == "-a" else 1
+            if i < len(words) and words[i].text == "--":
+                i += 1
+            continue
+        if prog == "nice":
+            i += 1
+            if i < len(words) and words[i].text == "-n":
+                i += 2
+            elif i < len(words) and re.fullmatch(r"-\d+", words[i].text):
+                i += 1
+            continue
+        if prog == "command":
+            j = i + 1
+            query = False
+            while j < len(words) and words[j].text.startswith("-") and words[j].text != "--":
+                if "v" in words[j].text or "V" in words[j].text:
+                    query = True
+                j += 1
+            if query:
+                return ("command", words[i + 1:])
+            if j < len(words) and words[j].text == "--":
+                j += 1
+            i = j
+            continue
+        if prog == "env":
+            j = i + 1
+            while j < len(words):
+                w = words[j].text
+                if w == "--":
+                    j += 1
+                    break
+                if w.startswith("-"):
+                    j += 2 if w in ("-u", "-C", "-S") else 1
+                    continue
+                if "=" in w and _IDENT_RE.fullmatch(w.split("=", 1)[0]):
+                    j += 1
+                    continue
+                break
+            i = j
+            continue
+        return (prog, words[i + 1:])
+    return ("", ())
+
+
+def _has_short_flag(args: tuple[Token, ...], flag_char: str, takes_arg: frozenset[str], stop_at_non_flag: bool = False) -> str | None:
+    takes_chars = {f[1] for f in takes_arg if len(f) == 2}
+    i = 0
+    while i < len(args):
+        w = args[i].text
+        if w == "--":
+            break
+        if w.startswith("-") and len(w) > 1 and not w.startswith("--"):
+            took_next = False
+            for idx, ch in enumerate(w[1:]):
+                if ch == flag_char:
+                    return w
+                if ch in takes_chars:
+                    # Remainder of this flag word (or the next arg if nothing follows) is the option's argument.
+                    if idx + 2 >= len(w):
+                        took_next = True
+                    break
+            i += 2 if took_next else 1
+            continue
+        if stop_at_non_flag:
+            break
+        i += 1
+    return None
+
+
+def bsd_findings(prog: str, args: tuple[Token, ...]) -> list[Finding]:
+    """GNU-only flags in one parsed command, checked for BSD userland (macOS)."""
+    out: list[Finding] = []
+    if prog in ("head", "tail"):
+        for a in args:
+            if a.text == "--":
+                break
+            if re.fullmatch(r"-\d+", a.text):
+                out.append(Finding("shell mechanics (BSD userland)", f"head/tail -N (use -n N): `{prog} {a.text}`"))
+                break
+    elif prog == "sed":
+        hit = _has_short_flag(args, "r", frozenset({"-e", "-f"}))
+        if hit:
+            out.append(Finding("shell mechanics (BSD userland)", f"sed -r (use -E): `sed {hit}`"))
+    elif prog in ("grep", "egrep", "fgrep"):
+        hit = _has_short_flag(args, "P", frozenset({"-e", "-f", "-m", "-A", "-B", "-C"}))
+        if hit:
+            out.append(Finding("shell mechanics (BSD userland)", f"grep -P (use -E): `{prog} {hit}`"))
+    elif prog == "xargs":
+        hit = _has_short_flag(args, "r", frozenset({"-E", "-I", "-J", "-L", "-n", "-P", "-s", "-d", "-a"}), stop_at_non_flag=True)
+        if hit:
+            out.append(Finding("shell mechanics (BSD userland)", f"xargs -r: `xargs {hit}`"))
+    elif prog == "date":
+        hit = _has_short_flag(args, "d", frozenset({"-f", "-r", "-v"}))
+        if hit:
+            out.append(Finding("shell mechanics (BSD userland)", f"date -d: `date {hit}`"))
+    elif prog == "find":
+        i = 0
+        in_exec = False
+        while i < len(args):
+            w = args[i].text
+            if in_exec:
+                if w in (";", "+"):
+                    in_exec = False
+                i += 1
+                continue
+            if w in ("-exec", "-execdir", "-ok", "-okdir"):
+                in_exec = True
+                i += 1
+                continue
+            if w == "-printf":
+                out.append(Finding("shell mechanics (BSD userland)", "find -printf: `find ... -printf`"))
+                break
+            if re.fullmatch(r"-newer[aBcm]t", w) and i + 1 < len(args) and args[i + 1].text.startswith("@"):
+                out.append(Finding("shell mechanics (BSD userland)", f"find -newermt @epoch (use a reference file and -newer): `find ... {w} {args[i + 1].text}`"))
+                break
+            i += 1
+    elif prog == "stat":
+        hit = _has_short_flag(args, "c", frozenset({"-f", "-t"}))
+        if hit:
+            out.append(Finding("shell mechanics (BSD userland)", f"stat -c: `stat {hit}`"))
+    return out
+
 
 # A secret literal on a command line or in code that builds one.
 # A quoted value that is written out: a double-quoted one opening with `$` is a variable, no literal.
@@ -116,24 +807,164 @@ def mutable_default(text: str) -> str | None:
         if v:
             return f"{text[m.start():m.end()]}... {v.group(0)}"
     return None
-SUDO = re.compile(r"(^|[\s;&|(])sudo(\s|$)")
-FORCED_PUSH = re.compile(r"\bgit\b[^\n;&|]*\bpush\b[^\n;&|]*(\s--force(-with-lease)?\b|\s-f\b|\s\+refs/|\s\+\w+(\s|$)|\s--mirror\b)")
-# a known long-running command piped straight into a reader, with no capture
-LONG_CMD = re.compile(r"(--run-tests|\bpytest\b|\bmake\b|\bnpm\s+test\b|\bcargo\s+(test|build)\b|\btox\b)")
-STRAIGHT_PIPE = re.compile(r"\|\s*(tail|head|grep)\b")
-CAPTURE = re.compile(r"\btee\b|(?<![\d&])>>?\s*(?!&)\S")  # a redirect to a FILE; `2>&1` is not a capture
-# a whole suite: `--run-tests` with no filter after it. Bounded, so no whole suite: `--changed` (what a change
-# touched), `--titles <FILE>` (exactly the tests listed) and `--list` (no test runs) -- a commit gate that picks
-# a tool's tests for it calls the last two
-FULL_SUITE = re.compile(r"--run-tests(?=\s*($|[;&|>)\n]|\d>|-(?!-(changed|titles|list)\b)))")
-# load on the machine: a CPU burner, or the same tests run again and again in a loop
-BURNER = re.compile(r"\byes\s*>\s*/dev/null|\bstress(-ng)?\s")
-# a loop with `--run-tests` in its condition or its body, up to its own `done`: one that closed before the
-# suite does not hold it (so a loop nested before the suite, inside another, hides the outer one)
-_IN_LOOP = r"(?:(?!\bdone\b)[\s\S])*?"
-SUITE_LOOP = re.compile(r"(?m)(?:^|[;&|(])\s*(?P<head>(?:while|until|for)\b[^\n;]*)" + _IN_LOOP
-                        + r"--run-tests[ \t]*(?P<filter>\S*)" + _IN_LOOP + r"\bdone\b")
-_FOR_WORDS = re.compile(r"for\s+(?P<var>\w+)\s+in\s+(?P<words>.*)")
+
+
+def _is_sudo_cmd(prog: str, args: tuple[Token, ...]) -> bool:
+    if prog == "sudo":
+        return True
+    if prog == "xargs":
+        i = 0
+        takes = frozenset({"-E", "-I", "-J", "-L", "-n", "-P", "-s", "-d", "-a"})
+        while i < len(args):
+            w = args[i].text
+            if w == "--":
+                i += 1
+                break
+            if w in takes:
+                i += 2
+                continue
+            if w.startswith("-") and len(w) > 1:
+                i += 1
+                continue
+            return Path(w).name == "sudo"
+    return False
+
+
+def _is_forced_push(prog: str, args: tuple[Token, ...]) -> bool:
+    if prog != "git":
+        return False
+    i = 0
+    takes = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--exec-path", "--config-env"})
+    while i < len(args):
+        w = args[i].text
+        if w in takes:
+            i += 2
+            continue
+        if w.startswith("-"):
+            i += 1
+            continue
+        break
+    if i >= len(args) or args[i].text != "push":
+        return False
+    seen_dd = False
+    for a in args[i + 1:]:
+        w = a.text
+        if w == "--" and not seen_dd:
+            seen_dd = True
+            continue
+        if not seen_dd:
+            if w in ("--force", "--force-with-lease", "--mirror") or w.startswith("--force-with-lease="):
+                return True
+            if w.startswith("-") and not w.startswith("--") and "f" in w[1:]:
+                return True
+        if w.startswith("+refs/") or re.match(r"^\+\w+", w):
+            return True
+    return False
+
+
+def _run_tests_call(prog: str, args: tuple[Token, ...]) -> tuple[bool, Token | None]:
+    if not prog or prog in _DATA_COMMANDS or prog == "git":
+        return (False, None)
+    for i, a in enumerate(args):
+        if a.text == "--run-tests":
+            return (True, args[i + 1] if i + 1 < len(args) else None)
+    return (False, None)
+
+
+def _is_full_suite(prog: str, args: tuple[Token, ...]) -> bool:
+    has_rt, nxt = _run_tests_call(prog, args)
+    if not has_rt:
+        return False
+    if nxt is None:
+        return True
+    return nxt.text.startswith("-") and nxt.text not in ("--changed", "--titles", "--list")
+
+
+def _is_burner(cmd: SimpleCmd, prog: str) -> bool:
+    if prog in ("stress", "stress-ng"):
+        return True
+    if prog == "yes":
+        return any(op in (">", ">>", ">|", "1>", "1>>", "&>", "&>>") and target == "/dev/null" for op, target in cmd.redirects)
+    return False
+
+
+def _is_suite_loop(cmd: SimpleCmd, prog: str, args: tuple[Token, ...]) -> bool:
+    has_rt, nxt = _run_tests_call(prog, args)
+    if not has_rt or not cmd.loops:
+        return False
+    for loop in cmd.loops:
+        if loop.kind != "for" or not loop.var or not loop.words:
+            return True
+        if any("$" in w.raw for w in loop.words):
+            return True
+        unquoted = [w.text for w in loop.words]
+        if len(set(unquoted)) != len(unquoted):
+            return True
+        if nxt is None or re.search(rf"\$\{{?{re.escape(loop.var)}\b", nxt.raw) is None:
+            return True
+    return False
+
+
+def _is_long_cmd(prog: str, args: tuple[Token, ...]) -> bool:
+    if _run_tests_call(prog, args)[0]:
+        return True
+    if prog in ("pytest", "make", "tox"):
+        return True
+    if prog == "npm" and args and args[0].text == "test":
+        return True
+    return prog == "cargo" and bool(args) and args[0].text in ("test", "build")
+
+
+def _pipeline_needs_capture(pipeline: Pipeline) -> bool:
+    long_idx: int | None = None
+    for idx, cmd in enumerate(pipeline.cmds):
+        prog, args = effective_cmd(cmd.words)
+        if _is_long_cmd(prog, args):
+            long_idx = idx
+            break
+    if long_idx is None:
+        return False
+    has_reader = any(effective_cmd(cmd.words)[0] in ("tail", "head", "grep") for cmd in pipeline.cmds[long_idx + 1:])
+    if not has_reader:
+        return False
+    for cmd in pipeline.cmds:
+        prog, _ = effective_cmd(cmd.words)
+        if prog == "tee":
+            return False
+        if any(op in (">", ">>", ">|", "1>", "1>>", "&>", "&>>") and not target.startswith("&") for op, target in cmd.redirects):
+            return False
+    return True
+
+
+def _secret_findings_cmd(cmd: SimpleCmd) -> list[Finding]:
+    parts: list[str] = [t.raw for t in cmd.assigns]
+    prog, _ = effective_cmd(cmd.words)
+    if cmd.words and prog not in _DATA_COMMANDS:
+        if prog == "git":
+            filtered: list[Token] = [cmd.words[0]]
+            skip_next = False
+            for a in cmd.words[1:]:
+                if skip_next:
+                    skip_next = False
+                    continue
+                if a.text in ("-m", "--message", "--grep"):
+                    skip_next = True
+                    continue
+                if a.text.startswith(("--message=", "--grep=")):
+                    continue
+                filtered.append(a)
+            parts.extend(t.raw for t in filtered)
+        else:
+            parts.extend(t.raw for t in cmd.words)
+    if not parts:
+        return []
+    line = " ".join(parts)
+    out: list[Finding] = []
+    for name, pat in SECRET_LITERALS:
+        m = pat.search(line)
+        if m:
+            out.append(Finding("secret", f"{name}: `{m.group(0)[:40]}`"))
+    return out
 
 
 def loads_machine(text: str) -> bool:
@@ -142,15 +973,11 @@ def loads_machine(text: str) -> bool:
     One loop is no repeat: a `for` whose variable is the suite's filter
     and whose words, written out, all differ -- each pass runs other tests.
     """
-    if BURNER.search(text):
-        return True
-    for loop in SUITE_LOOP.finditer(text):
-        head = _FOR_WORDS.match(loop["head"])
-        words = head["words"].split() if head else []
-        per_filter = (head is not None and "$" not in head["words"] and len(set(words)) == len(words) > 0
-                      and re.search(r"\$\{?" + head["var"] + r"\b", loop["filter"]) is not None)
-        if not per_filter:
-            return True
+    for pipeline in parse_shell(text):
+        for cmd in pipeline.cmds:
+            prog, args = effective_cmd(cmd.words)
+            if _is_burner(cmd, prog) or _is_suite_loop(cmd, prog, args):
+                return True
     return False
 
 
@@ -191,16 +1018,20 @@ def check_write(path: str, text: str, on_disk: str = "") -> list[Finding]:
     out: list[Finding] = []
     skip = allowed(text) | allowed(on_disk)
     shell = is_shell(path, text) or is_shell(path, on_disk)
-    if shell and "bsd" not in skip:
-        for name, pat in BSD_FLAGS:
-            m = pat.search(text)
-            if m:
-                out.append(Finding("shell mechanics (BSD userland)", f"{name}: `{m.group(0).strip()}`"))
-    if shell and "sudo" not in skip and SUDO.search(text):
-        out.append(Finding("sudo", "a script of yours must not call sudo; run the privileged command and say it needs root"))
     if shell:
-        out += check_tests(text, skip)
-    if "secret" not in skip:
+        pipelines = parse_shell(text)
+        cmds = [cmd for p in pipelines for cmd in p.cmds]
+        if "bsd" not in skip:
+            for cmd in cmds:
+                prog, args = effective_cmd(cmd.words)
+                out += bsd_findings(prog, args)
+        if "sudo" not in skip and any(_is_sudo_cmd(*effective_cmd(cmd.words)) for cmd in cmds):
+            out.append(Finding("sudo", "a script of yours must not call sudo; run the privileged command and say it needs root"))
+        out += _check_tests_cmds(cmds, skip)
+        if "secret" not in skip:
+            for cmd in cmds:
+                out += _secret_findings_cmd(cmd)
+    elif "secret" not in skip:
         for name, pat in SECRET_LITERALS:
             m = pat.search(text)
             if m:
@@ -212,32 +1043,37 @@ def check_write(path: str, text: str, on_disk: str = "") -> list[Finding]:
     return out
 
 
-def check_tests(text: str, skip: set[str]) -> list[Finding]:
-    """A command, or a shell script the agent writes to run: the tests the change touches, never the whole
-    suite (the deployment gate runs that), and no load on the machine unless the user said yes in chat."""
+def _check_tests_cmds(cmds: list[SimpleCmd], skip: set[str]) -> list[Finding]:
     out: list[Finding] = []
-    if "full-suite" not in skip and FULL_SUITE.search(text):
+    if "full-suite" not in skip and any(_is_full_suite(*effective_cmd(cmd.words)) for cmd in cmds):
         out.append(Finding("full suite", "run only the tests the change touches (`--run-tests <filter>` or `--changed`); "
                                          "the full suite is the deployment gate's -- `# gate:allow full-suite` only "
                                          "where the user asked for it"))
-    if "load" not in skip and loads_machine(text):
+    if "load" not in skip and any(_is_burner(cmd, effective_cmd(cmd.words)[0]) or _is_suite_loop(cmd, *effective_cmd(cmd.words)) for cmd in cmds):
         out.append(Finding("load", "a CPU burner or the same tests in a loop load the user's machine: ask in chat first; "
                                    "after their yes, `# gate:allow load` in the command"))
     return out
 
 
+def check_tests(text: str, skip: set[str]) -> list[Finding]:
+    """A command, or a shell script the agent writes to run: the tests the change touches, never the whole
+    suite (the deployment gate runs that), and no load on the machine unless the user said yes in chat."""
+    cmds = [cmd for p in parse_shell(text) for cmd in p.cmds]
+    return _check_tests_cmds(cmds, skip)
+
+
 def check_bash(command: str) -> list[Finding]:
     """pre-bash: what a command the agent runs must not be."""
-    out: list[Finding] = check_tests(command, allowed(command))
-    if SUDO.search(command):
+    pipelines = parse_shell(command)
+    cmds = [cmd for p in pipelines for cmd in p.cmds]
+    out: list[Finding] = _check_tests_cmds(cmds, allowed(command))
+    if any(_is_sudo_cmd(*effective_cmd(cmd.words)) for cmd in cmds):
         out.append(Finding("sudo", "never run sudo; hand the command over, or write a rollout step"))
-    if FORCED_PUSH.search(command):
+    if any(_is_forced_push(*effective_cmd(cmd.words)) for cmd in cmds):
         out.append(Finding("forced push", "a forced push only on the user's explicit instruction for that ref, in that turn"))
-    for name, pat in SECRET_LITERALS:
-        m = pat.search(command)
-        if m:
-            out.append(Finding("secret", f"{name}: `{m.group(0)[:40]}`"))
-    if LONG_CMD.search(command) and STRAIGHT_PIPE.search(command) and not CAPTURE.search(command):
+    for cmd in cmds:
+        out += _secret_findings_cmd(cmd)
+    if any(_pipeline_needs_capture(p) for p in pipelines):
         out.append(Finding("capture first", "a long command is captured to a file (`> file 2>&1` or `| tee file`) and read from there; never piped straight into tail/head/grep"))
     return out
 
@@ -520,6 +1356,42 @@ def t_markdown_repeats_whole_file() -> None:
     assert not markdown_repeats("# A\n\nSee `python.instructions.md`.\n\n## B\n\nAlso `python.instructions.md`.\n"), "a file name is not a setting"
 
 
+def t_calls_not_data_and_mytm_session() -> None:
+    # my-tm session calls (2026-11-12) and equivalent data/comment/heredoc cases must pass
+    assert not check_write("my-tm.sh", '#!/bin/dash\nplutil -p "$_sp/backup_manifest.plist"\ntmutil addexclusion -p "$CACHE_DIR"\nps -p "$2"\n')
+    assert not check_bash('plutil -p "/Library/Preferences/com.apple.TimeMachine.plist"')
+    assert not check_write("check.sh", '#!/bin/sh\ngrep -q "# must run sudo as root" /etc/conf\n')
+    assert not check_write("check.sh", '#!/bin/sh\nsed -n "/# sudo /p" /etc/conf\nawk "/# sudo / {print}" /etc/conf\n')
+    assert not check_write("my-tm.sh", '#!/bin/dash\n## under sudo this belongs to the user\nerr "$1 needs root: re-run with sudo."\n')
+    assert not check_bash('grep -q "# run sudo here" /etc/conf')
+    assert not check_bash('grep "sshpass -p \'hunter22\'" script.sh')
+    assert not check_bash("command -v sudo")
+    assert not check_bash('git commit -m "avoid sudo, git push --force, and --run-tests"')
+    assert not check_bash('echo "never run ./tool --run-tests"')
+    assert not check_write("my-tm.sh", '#!/bin/dash\ncase "${CMD:-}" in\n\t--run-tests) run_tests "$@" ;;\nesac\n')
+    assert not check_write("my-tm.sh", '\t\t--run-tests) run_tests "$@" ;;\n', on_disk="#!/bin/dash\n")
+    assert not check_write("my-tm.sh", '#!/bin/dash\nawk \'while (match(f, /--[a-z]+/)) {}\' x\n./my-tm.sh --run-tests foo\n')
+    assert not check_write("cmd.sh", '#!/bin/dash\nfind . -name x && grep -e "-newermt @" f\ndate -f"%Y-%m-%d" 2026-11-30 +%s\n')
+    assert not check_write("TODO.local.md", 'a `mkdir -p "$dir"`, `cp -p "$f"`, `plutil -p "$plist"`, `grep -q "run sudo here" "$f"`\n')
+    heredoc_mem = "cat <<'EOF' > /tmp/memory.md\nmkdir -p \"/tmp/x\"\nsudo rm -rf /\n./my-tm.sh --run-tests\nsshpass -p 'hunter22' ssh host\nEOF\n"
+    assert not check_bash(heredoc_mem), "heredoc writing data must not be read as shell calls"
+    assert not check_bash("ls # sudo git push --force --run-tests"), "comment is not a call"
+
+    # Real calls must still be refused
+    assert any(f.check == "full suite" for f in check_bash("./my-tm.sh --run-tests"))
+    assert any(f.check == "full suite" for f in check_bash("TESTS_JOBS=4 ./my-tm.sh --run-tests"))
+    assert any(f.check == "full suite" for f in check_bash("./my-tm.sh --run-tests # comment"))
+    assert any(f.check == "full suite" for f in check_bash("./my-tm.sh --run-tests </dev/null"))
+    assert any(f.check == "full suite" for f in check_bash("sh -c './my-tm.sh --run-tests'"))
+    assert any(f.check == "full suite" for f in check_write("run.sh", "#!/bin/dash\n./my-tm.sh --run-tests\n"))
+    assert any(f.check == "sudo" for f in check_bash("if sudo -n true; then echo ok; fi"))
+    assert any(f.check == "sudo" for f in check_bash("FOO=1 sudo ls"))
+    assert any(f.check == "sudo" for f in check_bash("sh -c 'sudo chmod 750 x'"))
+    assert any(f.check == "sudo" for f in check_bash("x=$(sudo id)"))
+    assert any(f.check == "sudo" for f in check_write("check.sh", "#!/bin/sh\nsudo chmod 750 /etc/foo\n"))
+    assert any(f.check == "sudo" for f in check_bash("sh <<'EOF'\nsudo id\nEOF\n"))
+
+
 def t_post_write_is_advisory() -> None:
     with tempfile.TemporaryDirectory() as d:
         p = Path(d) / "bad.sh"
@@ -541,6 +1413,7 @@ TESTS: list[tuple[str, Callable[[], None]]] = [
     ("tests at the right size", t_tests_at_the_right_size),
     ("hook input parsing", t_hook_input_parsing),
     ("markdown repeats whole file", t_markdown_repeats_whole_file),
+    ("calls not data and my-tm session", t_calls_not_data_and_mytm_session),
     ("post-write is advisory", t_post_write_is_advisory),
 ]
 
