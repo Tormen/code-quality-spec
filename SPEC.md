@@ -546,7 +546,7 @@ to commit the violation.
 | notifies | suite | `--test-mail` with a stub transport |
 | unrepresentable, shaped, parsed once, composed | type checker + judgement | pyright strict (`"strict": ["**"]`); the rest memory |
 | Python mechanics | linter | ruff: `BLE001` blind except, `FBT001`/`FBT002` positional boolean, `B006` mutable default, `ANN401` `Any`, plus the project's selected rule set |
-| shell mechanics | linter + gate | `shellcheck -s <shebang dialect>`, `<shell> -n`; a gate refuses GNU-only flags in a script that targets BSD userland (`head -N`, `sed -r`, `grep -P`, `xargs -r`, `date -d`, `find -printf`, `stat -c`) |
+| shell mechanics | linter + gate | `shellcheck -s <shebang dialect>`, `<shell> -n`; a gate refuses GNU-only flags in a script that targets BSD userland (`head -N`, `sed -r`, `grep -P`, `xargs -r`, `date -d`, `find -printf`, `find -newermt @<epoch>`, `stat -c`) |
 | WHEN running commands | gate | a gate refuses a known long command piped straight into `tail`/`head`/`grep` without a capture |
 | WHEN committing | gate + setting | a gate refuses `sudo`, `--force`, `+refspec`; the harness setting that adds an AI trailer is off |
 | everything else in 2.6 | judgement | memory |
