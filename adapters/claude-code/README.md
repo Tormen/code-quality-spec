@@ -29,8 +29,13 @@ second line carries the spec's stamp, so a stale section is visible.
 
 - `pre-write` (Write, Edit) **refuses** a GNU-only flag in a shell file, a
   secret literal, a mutable default in a Python signature, `sudo` in a
-  script, and in a shell script the two below that load the machine: exit 2,
-  one line per finding naming the check.
+  script, in a shell script the two below that load the machine, and any
+  edit of a file a tool keeps (ids, stamps) that names its one writer on a
+  line of its own -- the refusal names that command:
+
+      <!-- gate:written-by <the command that writes it> -->
+
+  Exit 2, one line per finding naming the check.
 - `pre-bash` **refuses** `sudo`, a forced push, a secret literal, a known
   long command piped straight into tail/head/grep without a capture, a whole
   suite (`--run-tests` with no filter: while working, only the tests a change

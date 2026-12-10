@@ -10,7 +10,9 @@ shell script written for BSD userland, a secret literal in a command, a
 mutable default in a Python signature, `sudo`, a forced push, a long
 command piped straight into tail/head/grep without a capture, a whole
 `--run-tests` suite, a CPU burner or the same tests run again in a loop
--- the last two also in a shell script written to run them); the
+-- the last two also in a shell script written to run them -- and any
+edit of a file whose `<!-- gate:written-by <command> -->` line names the
+one command that writes it); the
 post-write gate is advisory: it runs the linters it finds and prints their
 findings as context.
 
@@ -25,6 +27,7 @@ settings.json (see settings.snippet.json beside this file):
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import re
 import shutil
@@ -1008,14 +1011,33 @@ def allowed(text: str) -> set[str]:
     return set(_ALLOW.findall(text))
 
 
+# a line of its own, so a file that only quotes the marker (this one, a document) is not owned
+_WRITTEN_BY = re.compile(r"^<!-- gate:written-by (.+?) -->$", re.M)
+
+
+def written_by(text: str) -> str:
+    """The command a file names as its one writer, by a line
+    `<!-- gate:written-by <command> -->`; "" when it names none.
+
+    For files a tool keeps -- ids, stamps, a lock -- that a hand edit
+    would corrupt without an error. No `gate:allow` lifts it: the
+    tool writes the file itself, not through an editor's Write or Edit.
+    """
+    m = _WRITTEN_BY.search(text)
+    return m.group(1) if m else ""
+
+
 def check_write(path: str, text: str, on_disk: str = "") -> list[Finding]:
     """pre-write: what a Write's content or an Edit's new_string must not contain.
 
     `on_disk` is the file as it is before the call: an Edit's new_string
-    is a fragment, so the file's `gate:allow` tokens and its shebang are
-    read from there.
+    is a fragment, so the file's `gate:allow` tokens, its shebang and its
+    `gate:written-by` line are read from there.
     """
     out: list[Finding] = []
+    owner = written_by(on_disk) or written_by(text)
+    if owner:
+        out.append(Finding("written-by", f"{Path(path).name} is written by `{owner}` only -- run that, never an edit"))
     skip = allowed(text) | allowed(on_disk)
     shell = is_shell(path, text) or is_shell(path, on_disk)
     if shell:
@@ -1392,6 +1414,34 @@ def t_calls_not_data_and_mytm_session() -> None:
     assert any(f.check == "sudo" for f in check_bash("sh <<'EOF'\nsudo id\nEOF\n"))
 
 
+def t_written_by_file_refuses_a_hand_edit() -> None:
+    # the real case (2026-11-22): entries added to a TODO.local.md by hand, without the
+    # [stamp] its one writer gives them; the file names that writer on a line of its own
+    owner = "my-ai w add|start|wait|done|drop|rewrite"
+    todo = (f"<!-- gate:written-by {owner} -->\n# TODO -- my-plex\n\n"
+            "- A OPEN reencode the 4K titles [2026-11-21_1802.11]\n")
+    hand = "- B OPEN check the new ffmpeg flags\n"
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d) / "TODO.local.md"
+        p.write_text(todo, encoding="utf-8")
+        for tool, key, text in (("Edit", "new_string", hand), ("Write", "content", todo + hand)):
+            call = {"tool_name": tool, "tool_input": {"file_path": str(p), key: text}}
+            real, sys.stderr = sys.stderr, io.StringIO()
+            try:
+                rc = run_mode("pre-write", call)
+                said = sys.stderr.getvalue()
+            finally:
+                sys.stderr = real
+            assert rc == EXIT_REFUSE, f"{tool} of a written-by file must be refused"
+            assert owner in said, f"the refusal names the writer: {said!r}"
+        p.write_text(todo.split("\n", 1)[1], encoding="utf-8")
+        assert run_mode("pre-write", {"tool_input": {"file_path": str(p), "new_string": hand}}) == 0, \
+            "a TODO.local.md naming no writer is anyone's"
+    assert check_write("new/TODO.local.md", todo + hand), "a Write creating one by hand"
+    assert not check_write("gate.py", f'X = "<!-- gate:written-by {owner} -->"\n'), "quoting the marker owns nothing"
+    assert not check_write("README.md", f"    <!-- gate:written-by {owner} -->\n"), "an indented example owns nothing"
+
+
 def t_post_write_is_advisory() -> None:
     with tempfile.TemporaryDirectory() as d:
         p = Path(d) / "bad.sh"
@@ -1414,6 +1464,7 @@ TESTS: list[tuple[str, Callable[[], None]]] = [
     ("hook input parsing", t_hook_input_parsing),
     ("markdown repeats whole file", t_markdown_repeats_whole_file),
     ("calls not data and my-tm session", t_calls_not_data_and_mytm_session),
+    ("written-by file refuses a hand edit", t_written_by_file_refuses_a_hand_edit),
     ("post-write is advisory", t_post_write_is_advisory),
 ]
 
