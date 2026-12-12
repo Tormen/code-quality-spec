@@ -178,10 +178,13 @@ they are applied in the edit, not remembered afterwards.
 - **analogue** -- the nearest existing thing in the tool (same read/write
   character, same scope, same destructiveness) is found, its shape copied,
   and named. When the analogue contradicts what taste proposed, the
-  analogue wins, and the reply says so. Consistency is derived from the
-  tool, never from preference. A convention is changed only with new
-  information and by converting every old use in the same change -- never
-  left beside the old.
+  analogue wins, and the reply says so. A house rule beats the analogue:
+  an undoable change runs at once even where the nearest verb guards one
+  with `go` (the user, 2026-11-24: "this is easily / cheaply revertable
+  and we said all that is revertable does not need the go"). Consistency
+  is derived from the tool, never from preference. A convention is changed
+  only with new information and by converting every old use in the same
+  change -- never left beside the old.
   *Test:* the analogue is named.
 - **deep** -- the body does real work behind a short signature. A unit that
   only forwards its arguments to a near-identical signature, or two units
@@ -279,6 +282,13 @@ they are applied in the edit, not remembered afterwards.
   works; and after it passes, the fix is neutered in a copy and the test
   must fail against it. A test that passes before the fix certifies the
   bug.
+  **Every bug and every problem gets one, ALWAYS, from the REAL case** (the
+  user, 2026-11-26: "please ensure that ALL bugs and problems ALWAYS get a
+  real-world regression test !"): the command the user typed, the config
+  and the output they pasted, as they happened -- never an input made up to
+  pass. The task filed for it names that case as its test (`Test: mytool
+  start web starts the web service -- no ERROR 011`), so the builder starts
+  from it and the case never comes back unseen.
   *Test:* the test fails on the neutered copy.
 - **tested at the right size** -- while working, only the tests the change
   touches are run (`--run-tests <filter>`: seconds, not minutes); the FULL

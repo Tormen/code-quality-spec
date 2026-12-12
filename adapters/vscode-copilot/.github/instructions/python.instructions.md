@@ -4,7 +4,7 @@ applyTo: "**/*.py"
 
 # Python
 
-<!-- rendered by tools/render-adapters from SPEC.md d124dfc9c4b6; do not edit here -- edit the spec and re-render -->
+<!-- rendered by tools/render-adapters from SPEC.md 2cc3ed35bb81; do not edit here -- edit the spec and re-render -->
 
 ## Python
 
