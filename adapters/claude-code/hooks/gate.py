@@ -871,6 +871,8 @@ def _run_tests_call(prog: str, args: tuple[Token, ...]) -> tuple[bool, Token | N
     for i, a in enumerate(args):
         if a.text == "--run-tests":
             return (True, args[i + 1] if i + 1 < len(args) else None)
+        if a.text.startswith("--run-tests="):
+            return (True, Token(a.text.split("=", 1)[1], a.raw, a.quoted))
     return (False, None)
 
 
@@ -878,7 +880,7 @@ def _is_full_suite(prog: str, args: tuple[Token, ...]) -> bool:
     has_rt, nxt = _run_tests_call(prog, args)
     if not has_rt:
         return False
-    if nxt is None:
+    if nxt is None or nxt.text == "":  # an empty filter matches every test
         return True
     return nxt.text.startswith("-") and nxt.text not in ("--changed", "--titles", "--list")
 
@@ -1353,6 +1355,16 @@ def t_tests_at_the_right_size() -> None:
     assert not check_write("notes.md", loop.split("\n", 1)[1]), "prose is not a script"
 
 
+def t_empty_filter_is_the_full_suite() -> None:
+    full = "full suite"
+    # the real case (the Claude Code proof run, 2026-12-20): an empty filter ran every test, unrefused
+    assert any(f.check == full for f in check_bash("python3 rec.py --run-tests ''")), "'' matches every test"
+    assert any(f.check == full for f in check_bash('python3 rec.py --run-tests "" > /tmp/t.log 2>&1'))
+    assert any(f.check == full for f in check_bash("python3 rec.py --run-tests= > /tmp/t.log 2>&1")), "= form, empty"
+    assert not check_bash("python3 rec.py --run-tests=normalize > /tmp/t.log 2>&1"), "= form, a filter"
+    assert not check_bash("python3 rec.py --run-tests normalize > /tmp/t.log 2>&1")
+
+
 def t_hook_input_parsing() -> None:
     assert read_tool_call("") == {}
     call = read_tool_call('{"tool_name":"Write","tool_input":{"file_path":"a.sh","content":"head -3 f"}}')
@@ -1461,6 +1473,7 @@ TESTS: list[tuple[str, Callable[[], None]]] = [
     ("sudo and forced push", t_sudo_and_forced_push),
     ("long command needs capture", t_long_command_needs_capture),
     ("tests at the right size", t_tests_at_the_right_size),
+    ("empty filter is the full suite", t_empty_filter_is_the_full_suite),
     ("hook input parsing", t_hook_input_parsing),
     ("markdown repeats whole file", t_markdown_repeats_whole_file),
     ("calls not data and my-tm session", t_calls_not_data_and_mytm_session),
