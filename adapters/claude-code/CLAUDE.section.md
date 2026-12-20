@@ -1,6 +1,6 @@
 ## Principles, ranked -- every rule is an instance of one
 
-<!-- rendered by tools/render-adapters from SPEC.md 2cc3ed35bb81; do not edit here -- edit the spec and re-render -->
+<!-- rendered by tools/render-adapters from SPEC.md 73b392551f53; do not edit here -- edit the spec and re-render -->
 
 This section names what the checks below are instances of, so a case no
 check covers is still decided right. There are three tiers. The FLOOR is
@@ -137,7 +137,7 @@ carry the detail.
 
 ## CODE DESIGN: the checks, by the moment they fire
 
-<!-- rendered by tools/render-adapters from SPEC.md 2cc3ed35bb81; do not edit here -- edit the spec and re-render -->
+<!-- rendered by tools/render-adapters from SPEC.md 73b392551f53; do not edit here -- edit the spec and re-render -->
 
 ### BEFORE writing a unit (a function, class, module, verb or flag)
 

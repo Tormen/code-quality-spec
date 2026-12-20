@@ -717,6 +717,52 @@ def _has_short_flag(args: tuple[Token, ...], flag_char: str, takes_arg: frozense
     return None
 
 
+def _sed_bare_i(args: tuple[Token, ...]) -> str | None:
+    """`-i <word>` as BSD sed reads it, when that reading cannot be what was meant (GNU's bare -i), else None.
+
+    BSD's -i always takes an argument: attached (-i.bak) or the next word (-i '', -i .bak). Written for
+    GNU, `sed -i 's/a/b/' x` makes the script the suffix and x the script. Refused when the word taken
+    as the suffix is an option, or when after it no script and file are left.
+    """
+    script_given = False
+    suffix_at: int | None = None
+    operands = 0
+    i = 0
+    while i < len(args):
+        w = args[i].text
+        if w == "--":
+            operands += len(args) - i - 1
+            break
+        if w.startswith("-") and len(w) > 1 and not w.startswith("--"):
+            took_next = False
+            for idx, ch in enumerate(w[1:]):
+                rest = w[idx + 2:]
+                if ch in "ef":
+                    script_given = True
+                    took_next = not rest
+                    break
+                if ch == "i":
+                    if not rest:
+                        suffix_at = i
+                        took_next = True
+                    break
+            i += 2 if took_next else 1
+            continue
+        operands += 1
+        i += 1
+    if suffix_at is None:
+        return None
+    flag = args[suffix_at].text
+    if suffix_at + 1 >= len(args):
+        return flag
+    suffix = args[suffix_at + 1]
+    if suffix.text.startswith("-"):
+        return f"{flag} {suffix.raw}"
+    if operands < (0 if script_given else 1) + 1:
+        return f"{flag} {suffix.raw}"
+    return None
+
+
 def bsd_findings(prog: str, args: tuple[Token, ...]) -> list[Finding]:
     """GNU-only flags in one parsed command, checked for BSD userland (macOS)."""
     out: list[Finding] = []
@@ -731,6 +777,9 @@ def bsd_findings(prog: str, args: tuple[Token, ...]) -> list[Finding]:
         hit = _has_short_flag(args, "r", frozenset({"-e", "-f"}))
         if hit:
             out.append(Finding("shell mechanics (BSD userland)", f"sed -r (use -E): `sed {hit}`"))
+        bare_i = _sed_bare_i(args)
+        if bare_i:
+            out.append(Finding("shell mechanics (BSD userland)", f"sed -i without a suffix (BSD reads the next word as the suffix; use -i '' or -i.bak): `sed {bare_i}`"))
     elif prog in ("grep", "egrep", "fgrep"):
         hit = _has_short_flag(args, "P", frozenset({"-e", "-f", "-m", "-A", "-B", "-C"}))
         if hit:
@@ -1248,6 +1297,20 @@ def t_bsd_flags_in_shell_only() -> None:
     assert not check_write("tool", "#!/usr/bin/env dash\nsed -E 's/a/b/' f\n")
 
 
+def t_sed_i_needs_a_suffix() -> None:
+    # the real case (2026-12-20, retiring pre-write-edit-bsd-check.sh): it passed both gates;
+    # BSD sed takes 's/a/b/' as the backup suffix and then x as the script
+    assert check_write("x.sh", "#!/bin/dash\nsed -i 's/a/b/' x\n"), "GNU's bare -i"
+    assert check_write("x.sh", "#!/bin/dash\nsed -ni 's/a/b/p' x\n"), "-i last in a cluster"
+    assert check_write("x.sh", "#!/bin/dash\nsed -i -e 's/a/b/' x\n"), "an option taken as the suffix"
+    assert check_write("x.sh", "#!/bin/dash\nsed -e 's/a/b/' -i x\n"), "the file taken as the suffix"
+    assert not check_write("x.sh", "#!/bin/dash\nsed -i '' 's/a/b/' x\n")
+    assert not check_write("x.sh", '#!/bin/dash\nsed -i "" -e "s/a/b/" "$f"\n')
+    assert not check_write("x.sh", "#!/bin/dash\nsed -i.bak 's/a/b/' x\n")
+    assert not check_write("x.sh", "#!/bin/dash\nsed -i .bak 's/a/b/' x\n"), "a separate suffix BSD reads"
+    assert not check_write("x.sh", "#!/bin/dash\nsed -n 's/-i/x/p' f\n"), "-i inside the script"
+
+
 def t_find_newer_epoch_is_gnu_only() -> None:
     # BSD find: "Can't parse date/time: @1796037337", rc 1 -- a date it parses, an epoch it does not
     assert check_write("cmd.sh", '#!/bin/dash\nfind "$dir" -type f -newermt @1796037337\n'), "an epoch after -newermt"
@@ -1464,6 +1527,7 @@ def t_post_write_is_advisory() -> None:
 
 TESTS: list[tuple[str, Callable[[], None]]] = [
     ("bsd flags in shell only", t_bsd_flags_in_shell_only),
+    ("sed -i needs a suffix", t_sed_i_needs_a_suffix),
     ("find newer epoch is gnu only", t_find_newer_epoch_is_gnu_only),
     ("allow token exempts one check", t_allow_token_exempts_one_check),
     ("secret literals refused anywhere", t_secret_literals_refused_anywhere),
