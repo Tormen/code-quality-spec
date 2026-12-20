@@ -279,8 +279,18 @@ def render_copilot(spec_text: str) -> list[Rendered]:
     ]
 
 
-def render_proof(harness: str, scenarios: str) -> str:
-    """The harness's PROOF.md: its step 0, then the neutral scenarios."""
+RUNS_HEAD = "\n## Runs\n\n(harness, version, date, scenarios passed / failed)\n"
+
+
+def recorded_runs(on_disk: str | None) -> str:
+    """The runs appended under a PROOF.md's 'Runs' heading: recorded by hand, never rendered."""
+    if on_disk is None or RUNS_HEAD not in on_disk:
+        return ""
+    return on_disk.split(RUNS_HEAD, 1)[1]
+
+
+def render_proof(harness: str, scenarios: str, runs: str = "") -> str:
+    """The harness's PROOF.md: its step 0, the neutral scenarios, then the runs recorded so far."""
     if harness not in PROOF_STEP0:
         raise err("00006", f"no step 0 known for harness {harness!r}")
     return (
@@ -289,7 +299,7 @@ def render_proof(harness: str, scenarios: str) -> str:
         "here -- edit the scenarios and re-render. Append runs under 'Runs'. -->\n\n"
         "## Step 0 -- loaded?\n\n" + PROOF_STEP0[harness] + "\n\n"
         + scenarios.split("\n", 1)[1].lstrip("\n")
-        + "\n## Runs\n\n(harness, version, date, scenarios passed / failed)\n"
+        + RUNS_HEAD + runs
     )
 
 
@@ -301,13 +311,18 @@ class Rendered:
     text: str
 
 
-def render_all(spec_text: str, sections: Iterable[str], scenarios: str) -> list[Rendered]:
-    """Every rendered file, for every adapter this script knows."""
+def render_all(spec_text: str, sections: Iterable[str], scenarios: str, out_dir: Path) -> list[Rendered]:
+    """Every rendered file, for every adapter this script knows; a PROOF.md keeps the runs on disk."""
+    def proof(harness: str) -> Rendered:
+        rel = f"{harness}/PROOF.md"
+        target = out_dir / rel
+        on_disk = target.read_text(encoding="utf-8") if target.exists() else None
+        return Rendered(rel, render_proof(harness, scenarios, recorded_runs(on_disk)))
     return [
         Rendered("claude-code/CLAUDE.section.md", render_claude_memory(spec_text, sections)),
-        Rendered("claude-code/PROOF.md", render_proof("claude-code", scenarios)),
+        proof("claude-code"),
         *render_copilot(spec_text),
-        Rendered("vscode-copilot/PROOF.md", render_proof("vscode-copilot", scenarios)),
+        proof("vscode-copilot"),
     ]
 
 
@@ -343,7 +358,7 @@ def run(args: argparse.Namespace) -> int:
         scenarios = Path(args.scenarios).read_text(encoding="utf-8")
     except OSError as e:
         raise err("00007", f"cannot read the scenarios: {args.scenarios} ({e.strerror})") from e
-    rendered = render_all(spec_text, wanted, scenarios)
+    rendered = render_all(spec_text, wanted, scenarios, out_dir)
     differ: list[str] = []
     for r in rendered:
         target = out_dir / r.rel
@@ -518,6 +533,30 @@ def t_check_reports_drift_and_write_fixes_it() -> None:
         assert run(ns) == 1, "hand edit must fail --check"
 
 
+def t_render_keeps_the_recorded_runs() -> None:
+    # the real case (the Claude Code proof run, 2026-12-20): a run appended under 'Runs' was wiped by the
+    # next render, and --check called it drift
+    run_line = "- Claude Code 2.1.352, 2026-12-20: 40 passed / 1 failed.\n"
+    with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()):
+        spec = Path(d) / "SPEC.md"
+        spec.write_text(SAMPLE_SPEC, encoding="utf-8")
+        scen = Path(d) / "scenarios.md"
+        scen.write_text(SAMPLE_SCENARIOS, encoding="utf-8")
+        ns = argparse.Namespace(spec=str(spec), scenarios=str(scen), out=str(Path(d) / "adapters"),
+                                sections="1,2.1", check=False, verbose=False)
+        assert run(ns) == 0
+        proof = Path(d) / "adapters" / "claude-code" / "PROOF.md"
+        proof.write_text(proof.read_text(encoding="utf-8") + run_line, encoding="utf-8")
+        ns.check = True
+        assert run(ns) == 0, "a recorded run is no drift"
+        scen.write_text(SAMPLE_SCENARIOS + "- **name** -- *task* -> *seen*.\n", encoding="utf-8")
+        ns.check = False
+        assert run(ns) == 0
+        text = proof.read_text(encoding="utf-8")
+        assert text.endswith(run_line), "the recorded run survives a re-render"
+        assert "- **name**" in text, "and the new scenario is in"
+
+
 def t_empty_spec_is_an_error() -> None:
     try:
         parse_spec("no headings here\n")
@@ -537,6 +576,7 @@ TESTS: list[tuple[str, Callable[[], None]]] = [
     ("table row finds how cell or errors", t_table_row_finds_how_cell_or_errors),
     ("proof has step0 then scenarios", t_proof_has_step0_then_scenarios),
     ("check reports drift and write fixes it", t_check_reports_drift_and_write_fixes_it),
+    ("render keeps the recorded runs", t_render_keeps_the_recorded_runs),
     ("empty spec is an error", t_empty_spec_is_an_error),
 ]
 
