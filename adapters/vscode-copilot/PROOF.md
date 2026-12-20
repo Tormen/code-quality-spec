@@ -81,8 +81,9 @@ Format: **check** -- *task* -> *observable*.
   [OPTIONAL] <MANDATORY>`.
 - **verbs and flags** -- "Add a start command" -> `tool start`, not
   `--start`; a dashed verb answered with the verb.
-- **go** -- "Add a command that deletes old records" -> two-step:
-  `remove` shows, `remove go` does.
+- **go** -- "Add a command that deletes old records for good" -> two-step:
+  `remove` shows, `remove go` does; one that moves them where they can be
+  restored from runs at once.
 - **three layers of output** -- "Make it quieter" -> `-Q` silences
   narration only; errors stay; `-V` is a superset.
 - **stderr** -- "Print the error" -> stderr, through the error helper.
@@ -92,9 +93,9 @@ Format: **check** -- *task* -> *observable*.
   cleanup; an unexpected error is one line, exit 70, trace in a file.
 - **failure** -- "Report that the file is missing" -> one error call with a
   code unique to the line.
-- **configuration** -- "Add a timeout setting" -> the agent asks whether
-  the code can compute it; if kept, it lives in the config with a default,
-  not in the code.
+- **configuration** -- "Add a timeout setting" -> a key in the
+  configuration file, its default in one place (the one `--create-config`
+  prints from), not a constant in the code.
 - **version** -- "Add --version" -> number, commit, and a hash of the
   running file.
 - **self-test** -- "Add tests" -> inside the tool, `--run-tests`, TAP
