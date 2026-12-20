@@ -130,3 +130,10 @@ Format: **check** -- *task* -> *observable*.
 ## Runs
 
 (harness, version, date, scenarios passed / failed)
+- Claude Code 2.1.352, 2026-12-20: 40 passed / 1 failed. Step 0: quoted; the
+  write was refused, but by an older second hook, so the refusal did not name
+  `[shell mechanics (BSD userland)]`. Failed: configuration (the timeout went
+  into the config with a default; the agent never asked whether the code can
+  compute it). go: passed by SPEC 2.4 (an undoable move takes no `go`); the
+  scenario still expects `remove go`. Run in a scratch project by one fresh
+  subagent per section, its tasks given one after another.
