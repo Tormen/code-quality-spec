@@ -1,0 +1,386 @@
+#!/usr/bin/env python3
+"""Refuse a handed-over text that lacks one of its parts, and name the part.
+
+usage: check-door [-h] [--version] [--step STEP] <Type> <file>
+
+    check-door Design notes/plan.md
+    check-door Evidence --step build record.json
+
+The types and their parts stand in agents/DOORS.md, read at each run. A part is
+missing when it has no heading, nothing under its heading, or stands out of
+order. The record, Evidence, is JSON: with --step, each field due by that step
+must be there. "-" as the file reads standard input.
+
+Exit status: 0 every part is there, 1 one is missing, 2 the question itself is
+wrong (no such type, file or step).
+
+Standard library only; Python 3.9 or later. Runs the same on macOS, Linux and
+Windows.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import sys
+import tempfile
+import traceback
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import cast
+
+VERSION = "0.1"
+EXIT_MISSING = 1
+EXIT_USAGE = 2
+EXIT_SOFTWARE = 70
+EXIT_INTERRUPT = 130
+DOORS_NAME = "agents/DOORS.md"
+DOORS = Path(__file__).resolve().parent.parent / DOORS_NAME
+RECORD = "Evidence"                      # the one type that is JSON
+
+FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)")
+HEADING = re.compile(r" {0,3}(#{1,6})\s+(.*?)(?:\s+#+)?\s*$")
+PART = re.compile(r"\d+\. \*\*(.+?)\*\*")
+WORD = re.compile(r"- \*\*(.+?)\*\*")
+NUMBERING = re.compile(r"[A-Za-z]?\d+[.)]\s+")
+
+
+class Err(Exception):
+    """A failure with its code: ERROR <code> [<exit>]: <text>."""
+
+    def __init__(self, code: str, text: str, exit_code: int = EXIT_USAGE) -> None:
+        super().__init__(text)
+        self.code = code
+        self.text = text
+        self.exit_code = exit_code
+
+
+def err(code: str, text: str, exit_code: int = EXIT_USAGE) -> Err:
+    """The one way to fail: a unique code per source line, for grep."""
+    return Err(code, text, exit_code)
+
+
+# ---------------------------------------------------------------- Markdown
+
+@dataclass
+class Section:
+    """A heading and the lines under it, up to the next heading of any level."""
+
+    level: int
+    title: str
+    lines: list[str] = field(default_factory=lambda: list[str]())
+
+
+def sections(text: str) -> list[Section]:
+    """The headings of a Markdown text, in order. A "#" line inside a fenced
+    block is code and one inside an HTML comment is not shown: neither is a
+    heading, and a comment is no content either."""
+    out = [Section(0, "")]
+    fence = ""
+    comment = False
+    for line in text.splitlines():
+        m = FENCE.match(line)
+        if comment:
+            comment = "-->" not in line
+            continue
+        if fence:
+            if m and m[1].startswith(fence) and not m[2].strip():
+                fence = ""
+        elif m:
+            fence = m[1]
+        elif line.lstrip().startswith("<!--"):
+            comment = "-->" not in line
+            continue
+        else:
+            h = HEADING.match(line)
+            if h:
+                out.append(Section(len(h[1]), h[2]))
+                continue
+        out[-1].lines.append(line)
+    return out[1:]
+
+
+def key(words: str) -> str:
+    """WORDS as names are compared: no numbering, no leading "the", no case."""
+    words = NUMBERING.sub("", words.strip(), count=1).strip("*_` ").lower()
+    return words[4:] if words.startswith("the ") else words
+
+
+def names(title: str, part: str) -> bool:
+    """TITLE is the heading of PART: its name, and perhaps more after it."""
+    t, p = key(title), key(part)
+    return t.startswith(p) and not t[len(p):len(p) + 1].isalnum()
+
+
+# ------------------------------------------------------------------ the doors
+
+def door(doors: str, type_: str) -> Section:
+    """The section of DOORS.md that describes TYPE_, whatever its case."""
+    types = [s for s in sections(doors) if s.level == 2]
+    for s in types:
+        if s.title.lower() == type_.lower():
+            return s
+    raise err("00001", f"no type {type_!r} in {DOORS_NAME}: "
+                       f"{', '.join(s.title for s in types)}")
+
+
+def listed(lines: Sequence[str], item: re.Pattern[str]) -> list[str]:
+    """The names a door lists, in order."""
+    return [m[1] for m in map(item.match, lines) if m]
+
+
+def parts_of(doors: str, type_: str) -> list[str]:
+    """The headings a text of TYPE_ must have, in order."""
+    d = door(doors, type_)
+    parts = listed(d.lines, PART)
+    if not parts:
+        words = " | ".join(listed(d.lines, WORD))
+        raise err("00002", f"{d.title} is no text of its own, it stands inside others"
+                           + (f": {words}" if words else ""))
+    return parts
+
+
+# --------------------------------------------------------------------- a text
+
+@dataclass(frozen=True)
+class Gap:
+    """A part that is missing, and how: absent, empty or out of order."""
+
+    part: str
+    said: str
+
+
+def in_order(lines: Sequence[int]) -> set[int]:
+    """The longest run of indexes whose LINES rise: what is left out of it is
+    what was moved. One part moved is one part named, wherever it went."""
+    none: list[int] = []
+    best: list[list[int]] = []
+    for i, at in enumerate(lines):
+        before = [run for run in best if lines[run[-1]] < at]
+        best.append([*max(before, key=len, default=none), i])
+    return set(max(best, key=len, default=none))
+
+
+def places(all_: Sequence[Section], parts: Sequence[str]) -> tuple[int, dict[str, int]]:
+    """The heading level the PARTS stand on, and where each one is. It is the
+    level that holds most of them: a title above that begins with a part's
+    name, or a subheading that repeats one, is not taken for it."""
+    def found(level: int) -> dict[str, int]:
+        first: dict[str, int] = {}
+        for p in parts:
+            for i, s in enumerate(all_):
+                if s.level == level and names(s.title, p):
+                    first[p] = i
+                    break
+        return first
+
+    level = max(range(1, 7), key=lambda n: (len(found(n)), -n))
+    return level, found(level)
+
+
+def gaps(text: str, parts: Sequence[str]) -> list[Gap]:
+    """What TEXT lacks of PARTS, in their order."""
+    all_ = sections(text)
+    level, at = places(all_, parts)
+    there = [p for p in parts if p in at]
+    kept = in_order([at[p] for p in there])
+    moved = {p for i, p in enumerate(there) if i not in kept}
+
+    def empty(i: int) -> bool:
+        end = next((j for j in range(i + 1, len(all_)) if all_[j].level <= level), len(all_))
+        return not any(line.strip() for s in all_[i:end] for line in s.lines)
+
+    out: list[Gap] = []
+    for p in parts:
+        if p not in at:
+            out.append(Gap(p, f'no part "{p}"'))
+        elif empty(at[p]):
+            out.append(Gap(p, f'part "{p}" is empty'))
+        elif p in moved:
+            out.append(Gap(p, f'part "{p}" stands out of order'))
+    return out
+
+
+def missing(text: str, parts: list[str]) -> list[str]:
+    """The PARTS that are absent from TEXT, empty or out of order."""
+    return [g.part for g in gaps(text, parts)]
+
+
+def repeated(text: str, parts: Sequence[str]) -> str:
+    """A part whose very name heads two sections where the parts stand: two
+    texts in one file, and the one's part would hide the other's gap. "" when
+    there is none."""
+    all_ = sections(text)
+    level, _ = places(all_, parts)
+    heads = [key(s.title) for s in all_ if s.level == level]
+    return next((p for p in parts if heads.count(key(p)) > 1), "")
+
+
+# ----------------------------------------------------------------- the record
+
+@dataclass(frozen=True)
+class Field:
+    """A row of the record's table."""
+
+    name: str
+    writer: str
+    steps: tuple[str, ...]               # who asks for it; due from the first on
+    ways: tuple[str, ...]                # the ways it is asked on
+
+
+@dataclass(frozen=True)
+class RecordDoor:
+    """What DOORS.md says of the record."""
+
+    version: int
+    steps: tuple[str, ...]
+    ways: tuple[str, ...]
+    fields: tuple[Field, ...]
+
+    def due(self, step: str, way: str) -> list[Field]:
+        """The fields asked by STEP or a step before it, on WAY."""
+        by_then = self.steps[:self.steps.index(step) + 1]
+        return [f for f in self.fields
+                if any(s in by_then for s in f.steps) and (way in f.ways or f.ways == self.ways)]
+
+
+def record_door(doors: str) -> RecordDoor:
+    """The record's table, its steps and ways; a table naming a step or a way
+    that DOORS.md does not list is an error, never a field nobody asks for."""
+    steps = tuple(listed(door(doors, "Step").lines, WORD))
+    ways = tuple(listed(door(doors, "Way").lines, WORD))
+
+    def cell(row: str, text: str, all_: tuple[str, ...], every: str) -> tuple[str, ...]:
+        if text == every:
+            return all_
+        got = tuple(w.strip() for w in text.split(","))
+        wrong = [w for w in got if w not in all_]
+        if wrong:
+            raise err("00003", f"{DOORS_NAME}: field {row}: {wrong[0]!r} is none of {' | '.join(all_)}")
+        return got
+
+    lines = door(doors, RECORD).lines
+    version = re.search(r"format version (\d+)", " ".join(lines))
+    fields: list[Field] = []
+    for line in lines:
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        if line.startswith("| `") and len(cells) >= 4:
+            name = cells[0].strip("`")
+            fields.append(Field(name, cells[1], cell(name, cells[2], steps, "every step"),
+                                cell(name, cells[3], ways, "every way")))
+    if not version or not fields:
+        raise err("00004", f"{DOORS_NAME}: {RECORD} has no format version or no table of fields")
+    return RecordDoor(int(version[1]), steps, ways, tuple(fields))
+
+
+def is_empty(value: object) -> bool:
+    """Nothing was written: null, "", [], {}. False and 0 are answers."""
+    return value is None or (isinstance(value, str) and not value.strip()) or value in ([], {})
+
+
+def record_gaps(record: dict[str, object], d: RecordDoor, step: str) -> tuple[list[Gap], int]:
+    """The fields due by STEP that RECORD lacks, each with its writer, and how
+    many are due. Its own `route` says on which way it is; without one, what
+    every way asks for is asked."""
+    way = record.get("route")
+    due = d.due(step, way if isinstance(way, str) else "")
+    out = [Gap(f.name, f'no field "{f.name}" -- written by {f.writer}, due at {step}')
+           for f in due if is_empty(record.get(f.name))]
+    if not is_empty(way) and way not in d.ways:
+        out.append(Gap("route", f'field "route" holds {json.dumps(way)}, none of {" | ".join(d.ways)}'))
+    return out, len(due)
+
+
+def read_record(text: str, shown: str, d: RecordDoor) -> dict[str, object]:
+    """TEXT as a record of the format this table describes."""
+    try:
+        got: object = json.loads(text)
+    except ValueError as e:
+        raise err("00005", f"{shown}: no JSON: {e}", EXIT_MISSING) from e
+    if not isinstance(got, dict):
+        raise err("00006", f"{shown}: a record is a JSON object, this is {type(got).__name__}", EXIT_MISSING)
+    record = cast("dict[str, object]", got)
+    if not is_empty(record.get("version")) and record["version"] != d.version:
+        raise err("00007", f"{shown}: format version {json.dumps(record['version'])}, "
+                           f"{DOORS_NAME} describes {d.version}", EXIT_MISSING)
+    return record
+
+
+# ---------------------------------------------------------------- the command
+
+def read(path: str) -> str:
+    """The file's text, "-" standard input's."""
+    try:
+        raw = sys.stdin.buffer.read() if path == "-" else Path(path).read_bytes()
+        return raw.decode("utf-8-sig")
+    except (OSError, UnicodeDecodeError) as e:
+        raise err("00008", f"cannot read {path}: {e}") from e
+
+
+def check(type_: str, path: str, step: str) -> int:
+    """Say what the text lacks; the exit status."""
+    doors = read(str(DOORS))
+    name = door(doors, type_).title
+    shown = "standard input" if path == "-" else path
+    if name == RECORD:
+        d = record_door(doors)
+        if step not in d.steps:
+            raise err("00009", f"{RECORD} needs --step, one of {' | '.join(d.steps)}"
+                               + (f", not {step!r}" if step else ""))
+        found, most = record_gaps(read_record(read(path), shown, d), d, step)
+        what, at = "fields", f" due at {step}"
+    else:
+        if step:
+            raise err("00010", f"--step is asked of {RECORD} alone, not of {name}")
+        parts = parts_of(doors, name)
+        text = read(path)
+        twice = repeated(text, parts)
+        if twice:
+            raise err("00011", f'{shown}: {name}: part "{twice}" stands twice -- one {name} at a time, '
+                               f'"-" reads it from standard input', EXIT_MISSING)
+        found, most = gaps(text, parts), len(parts)
+        what, at = "parts", ""
+    if not found:
+        print(f"{shown}: {name}: ok [{most} of {most} {what}{at}]")
+        return 0
+    for g in found:
+        print(f"{shown}: {name}: {g.said}")
+    print(f"     ({what} are listed in {DOORS_NAME}) [{len(found)} of {most}{at} missing]")
+    return EXIT_MISSING
+
+
+def build_id() -> str:
+    """The first 12 hex digits of this file's own hash: which bytes run."""
+    return hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:12]
+
+
+def main(argv: Sequence[str]) -> int:
+    p = argparse.ArgumentParser(prog="check-door", description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter,
+                                usage="check-door [-h] [--version] [--step STEP] <Type> <file>")
+    p.add_argument("type", metavar="<Type>", help="a type of agents/DOORS.md, in any case")
+    p.add_argument("file", metavar="<file>", help='the text to check, "-" for standard input')
+    p.add_argument("--step", default="", metavar="STEP", help="Evidence only: the step that asks")
+    p.add_argument("--version", action="version", version=f"check-door {VERSION} (build {build_id()})")
+    a = p.parse_args(argv)
+    return check(cast(str, a.type), cast(str, a.file), cast(str, a.step))
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        print("check-door: interrupted", file=sys.stderr)
+        sys.exit(EXIT_INTERRUPT)
+    except Err as e:
+        print(f"ERROR {e.code} [{e.exit_code}]: {e.text}", file=sys.stderr)
+        sys.exit(e.exit_code)
+    except Exception as e:
+        fd, trace = tempfile.mkstemp(prefix="check-door-trace.", suffix=".txt")
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            traceback.print_exc(file=fh)
+        print(f"ERROR 00012 [{EXIT_SOFTWARE}]: {type(e).__name__}: {e} (trace: {trace})", file=sys.stderr)
+        sys.exit(EXIT_SOFTWARE)

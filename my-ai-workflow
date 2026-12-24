@@ -1,0 +1,433 @@
+#!/usr/bin/env python3
+"""The tests of this project's commands and of the texts they read.
+
+usage: my-ai-workflow --run-tests [FILTER]
+       my-ai-workflow --run-tests --list
+       my-ai-workflow --run-tests --titles <file>
+       my-ai-workflow [-h] [--version]
+
+--run-tests runs every test whose title contains FILTER, all of them without
+one, and prints TAP. --list prints each title with its function, separated by a
+tab. --titles runs exactly the titles the file holds, one per line; a title no
+test has fails the run.
+
+Exit status: 0 every test passed, 1 one failed, 2 the call itself is wrong.
+
+Standard library only; Python 3.9 or later. Runs the same on macOS, Linux and
+Windows.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import traceback
+from collections.abc import Callable, Sequence
+from pathlib import Path
+
+VERSION = "0.1"
+EXIT_FAILED = 1
+EXIT_USAGE = 2
+EXIT_SOFTWARE = 70
+EXIT_INTERRUPT = 130
+ROOT = Path(__file__).resolve().parent
+
+
+class Err(Exception):
+    """A failure with its code: ERROR <code> [<exit>]: <text>."""
+
+    def __init__(self, code: str, text: str, exit_code: int = EXIT_USAGE) -> None:
+        super().__init__(text)
+        self.code = code
+        self.text = text
+        self.exit_code = exit_code
+
+
+def err(code: str, text: str, exit_code: int = EXIT_USAGE) -> Err:
+    """The one way to fail: a unique code per source line, for grep."""
+    return Err(code, text, exit_code)
+
+
+def build_id() -> str:
+    """The first 12 hex digits of this file's own hash: which bytes run."""
+    return hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:12]
+
+
+# ------------------------------------------------------------ what tests share
+
+class Place:
+    """A temporary folder holding copies of the named project files, so a test
+    can change one without touching the project. Use it with `with`."""
+
+    def __init__(self, *files: str) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="my-ai-workflow-test.")
+        self.root = Path(self.tmp.name)
+        for f in files:
+            (self.root / f).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / f, self.root / f)
+
+    def __enter__(self) -> Place:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.tmp.cleanup()
+
+    def write(self, name: str, text: str) -> str:
+        """Write TEXT to the file NAME here; NAME again, for a command line."""
+        (self.root / name).write_text(text, encoding="utf-8")
+        return name
+
+    def edit(self, name: str, old: str, new: str) -> None:
+        """Replace OLD, which stands once in the file NAME."""
+        text = (self.root / name).read_text(encoding="utf-8")
+        assert text.count(old) == 1, f"{old!r} stands {text.count(old)} times in {name}"
+        self.write(name, text.replace(old, new))
+
+    def run(self, *args: str, given: str = "") -> tuple[int, str]:
+        """Run Python on ARGS here: exit status, then all it printed."""
+        env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONUTF8": "1"}
+        got = subprocess.run([sys.executable, *args], cwd=self.root, env=env, input=given.encode("utf-8"),
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60, check=False)
+        return got.returncode, got.stdout.decode("utf-8").replace("\r\n", "\n")
+
+
+def same(got: object, want: object) -> None:
+    """GOT is WANT, or the test fails showing both."""
+    assert got == want, f"\n   got: {got!r}\n  want: {want!r}"
+
+
+DESIGN = """\
+## Shop prices with tax
+
+### Why
+Customers see EUR 10 and pay EUR 12.
+
+### Executive summary
+Every price is shown with its tax.
+
+### Summary
+Price: an amount in cents, tax included.
+
+### The README, as it will read
+`price 10` prints EUR 12.00.
+
+### The output, as it will look
+```
+### The build plan
+```
+
+### The build plan
+1. `with_tax(cents: int) -> int`
+
+### The trace
+- asked: the price a customer pays
+"""
+
+# what the record of a bug holds when its tests are handed to the build
+BUG: dict[str, object] = {
+    "version": 1, "task": "AB", "birth": "2030-01-02 10:00", "route": "bug", "touches": "none",
+    "tests": {"titles": ["with_tax adds 20%"], "base": "3f2a91c", "state": "prepared"},
+}
+
+
+# ------------------------------------------------------------------- the tests
+
+def t_design_part_absent() -> None:
+    """The heading inside the fenced example is output, not the part."""
+    with Place("tools/check-door", "agents/DOORS.md") as p:
+        whole = p.write("plan.md", DESIGN)
+        same(p.run("tools/check-door", "Design", whole), (0, "plan.md: Design: ok [7 of 7 parts]\n"))
+        lacks = DESIGN.replace("### The build plan\n1. `with_tax(cents: int) -> int`\n\n", "")
+        same(p.run("tools/check-door", "Design", p.write("plan.md", lacks)),
+             (1, 'plan.md: Design: no part "The build plan"\n'
+                 '     (parts are listed in agents/DOORS.md) [1 of 7 missing]\n'))
+
+
+def t_part_added_to_doors() -> None:
+    with Place("tools/check-door", "agents/DOORS.md") as p:
+        plan = p.write("plan.md", DESIGN)
+        same(p.run("tools/check-door", "Design", plan)[0], 0)
+        p.edit("agents/DOORS.md", "7. **The trace** --", "7. **The risks** -- what may go wrong\n8. **The trace** --")
+        same(p.run("tools/check-door", "Design", plan),
+             (1, 'plan.md: Design: no part "The risks"\n'
+                 '     (parts are listed in agents/DOORS.md) [1 of 8 missing]\n'))
+
+
+def t_record_field_due_at_build() -> None:
+    """Refused at build and passed at tests; a design's own field, the
+    decision, is not asked of a bug but is of a design."""
+    with Place("tools/check-door", "agents/DOORS.md") as p:
+        def at(step: str, record: dict[str, object]) -> tuple[int, str]:
+            return p.run("tools/check-door", "Evidence", "--step", step, p.write("ab.json", json.dumps(record)))
+
+        same(at("build", BUG), (0, "ab.json: Evidence: ok [6 of 6 fields due at build]\n"))
+        lacks = {k: v for k, v in BUG.items() if k != "tests"}
+        same(at("build", lacks),
+             (1, 'ab.json: Evidence: no field "tests" -- written by the tests role, due at build\n'
+                 '     (fields are listed in agents/DOORS.md) [1 of 6 due at build missing]\n'))
+        same(at("build", {**BUG, "tests": {}})[0], 1)
+        same(at("tests", lacks)[0], 0)
+        rc, said = at("build", {**BUG, "route": "design"})
+        same(rc, 1)
+        assert 'no field "decision" -- written by the asker, due at build' in said, said
+
+
+def t_record_not_readable() -> None:
+    """A record of another format, on an unknown way or no JSON at all."""
+    with Place("tools/check-door", "agents/DOORS.md") as p:
+        for text, want in ((json.dumps({**BUG, "version": 2}), "format version 2, agents/DOORS.md describes 1"),
+                           (json.dumps({**BUG, "route": "bugfix"}), 'field "route" holds "bugfix", none of design | '),
+                           (json.dumps({**BUG, "route": ""}), 'no field "route" -- written by whoever files'),
+                           ("[]", "a record is a JSON object, this is list"),
+                           ("route: bug", "no JSON")):
+            rc, said = p.run("tools/check-door", "Evidence", "--step", "build", "-", given=text)
+            assert rc == 1 and want in said, f"{text}: rc {rc}: {said}"
+
+
+def t_doors_name_known_words() -> None:
+    """A step or a way misspelled in the table would be asked by nobody."""
+    for old, new, want in (
+            ("| the asker | tests | design |", "| the asker | test | design |", "'test' is none of tests | "),
+            ("| the asker | tests | design |", "| the asker | tests | desing |", "'desing' is none of design | ")):
+        with Place("tools/check-door", "agents/DOORS.md") as p:
+            p.edit("agents/DOORS.md", old, new)
+            rc, said = p.run("tools/check-door", "Evidence", "--step", "build", "-", given=json.dumps(BUG))
+            assert rc == 2 and want in said, f"rc {rc}: {said}"
+
+
+def t_part_empty_or_moved() -> None:
+    with Place("tools/check-door", "agents/DOORS.md") as p:
+        def said(text: str) -> str:
+            rc, out = p.run("tools/check-door", "Design", "-", given=text)
+            return f"{rc} {out}"
+
+        end = "     (parts are listed in agents/DOORS.md) [1 of 7 missing]\n"
+        for nothing in ("", "<!-- write\nthis -->\n", "#### Later\n"):
+            same(said(DESIGN.replace("Every price is shown with its tax.\n", nothing)),
+                 '1 standard input: Design: part "Executive summary" is empty\n' + end)
+        why = "### Why\nCustomers see EUR 10 and pay EUR 12.\n\n"
+        same(said(DESIGN.replace(why, "") + "\n" + why),
+             '1 standard input: Design: part "Why" stands out of order\n' + end)
+
+
+def t_two_texts_in_one_file() -> None:
+    """The second one's part would hide that the first lacks it. A subheading
+    that repeats a part's name is no second text."""
+    with Place("tools/check-door", "agents/DOORS.md") as p:
+        rc, said = p.run("tools/check-door", "Design", "-", given=DESIGN + DESIGN)
+        assert rc == 1 and 'part "Why" stands twice' in said, f"rc {rc}: {said}"
+        sub = DESIGN + "#### Why\nOne.\n#### Why\nTwo.\n"
+        same(p.run("tools/check-door", "Design", "-", given=sub)[0], 0)
+
+
+def t_question_wrong() -> None:
+    with Place("tools/check-door", "agents/DOORS.md") as p:
+        for args, want in ((("Desing", "-"), "no type 'Desing' in agents/DOORS.md: Idea, "),
+                           (("Severity", "-"), "stands inside others: critical | high | medium | low"),
+                           (("Design", "nowhere.md"), "cannot read nowhere.md"),
+                           (("Evidence", "-"), "Evidence needs --step, one of tests | build | "),
+                           (("Evidence", "--step", "bulid", "-"), "not 'bulid'"),
+                           (("Design", "--step", "build", "-"), "--step is asked of Evidence alone")):
+            rc, said = p.run("tools/check-door", *args)
+            assert rc == 2 and want in said, f"{args}: rc {rc}: {said}"
+
+
+def t_every_text_type() -> None:
+    """Each type with parts accepts a text made of exactly those headings; the
+    others are named as standing inside a text."""
+    with Place("tools/check-door", "agents/DOORS.md") as p:
+        doors = (p.root / "agents/DOORS.md").read_text(encoding="utf-8")
+        texts = 0
+        for block in re.split(r"^## ", doors, flags=re.M)[1:]:
+            name = block.splitlines()[0]
+            parts = re.findall(r"^\d+\. \*\*(.+?)\*\*", block, flags=re.M)
+            text = "".join(f"# {x}\nsomething\n" for x in parts)
+            rc, _ = p.run("tools/check-door", name, *(["--step", "tests"] if name == "Evidence" else []), "-",
+                             given=text or "{}")
+            same((name, rc), (name, 0 if parts else 1 if name == "Evidence" else 2))
+            texts += bool(parts)
+        assert texts > 10, f"only {texts} types with parts were read"
+
+
+def t_skeleton_skips() -> None:
+    """In a project that has nothing but unittest."""
+    with Place() as p:
+        shutil.copy2(ROOT / "tools/skeleton.py", p.root / "skeleton.py")
+        p.write("test_hold.py", """\
+import unittest
+from skeleton import skeleton
+
+class Hold(unittest.TestCase):
+    @skeleton("4f1c22", by="9b1e04c2")
+    def test_new(self) -> None:
+        self.fail("ran before its code was written")
+
+    @skeleton("4f1c22", by="9b1e04c2", replaces="test_old")
+    def test_newer(self) -> None:
+        self.fail("ran before its code was written")
+""")
+        rc, said = p.run("-m", "unittest", "-v")
+        same(rc, 0)
+        for want in ("skipped 'waits for 4f1c22, tests by 9b1e04c2'\n",
+                     "skipped 'waits for 4f1c22, tests by 9b1e04c2, replaces test_old'\n", "OK (skipped=2)"):
+            assert want in said, said
+        rc, said = p.run("-c", "from skeleton import skeleton; skeleton('4f1c22', by='')")
+        assert rc == 1 and "both need a key" in said, said
+
+
+def t_adapters_in_step() -> None:
+    """SPEC.md and proof/scenarios.md against every file rendered from them."""
+    got = subprocess.run([sys.executable, "-B", str(ROOT / "tools/render-adapters"), "--check"],
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60, check=False)
+    same((got.returncode, got.stdout.decode("utf-8")[:7]), (0, "in sync"))
+
+
+def t_runner() -> None:
+    """--list, --titles and a filter, asked of this command as a gate asks."""
+    with Place() as p:
+        me = str(ROOT / "my-ai-workflow")
+        same(p.run(me, "--run-tests", "--list"), (0, "".join(f"{t}\t{fn.__name__}\n" for t, fn in TESTS)))
+        one = "skeleton.py: unittest skips the test and says what it waits for"
+        rc, said = p.run(me, "--run-tests", "--titles", p.write("titles", f"{one}\n\n{one}\n"))
+        assert rc == 0 and said.startswith(f"1..1\nok 1 - {one}\n") and "1 passed, 0 failed [1 test]" in said, said
+        rc, said = p.run(me, "--run-tests", "--titles", p.write("titles", f"{one}\nno such test\n"))
+        assert rc == 1 and "1 passed" in said and "no test has the title 'no such test'" in said, said
+        same(p.run(me, "--run-tests", "--titles", p.write("titles", ""))[0], 0)
+        for args, want in ((("--run-tests", "no such test"), "no test title contains"),
+                           (("--run-tests", "--titles", "nowhere"), "cannot read nowhere"),
+                           (("--run-tests", "--titles"), "--titles takes one file"),
+                           (("--run-test",), "unknown: --run-test")):
+            rc, said = p.run(me, *args)
+            assert rc == 2 and want in said, f"{args}: rc {rc}: {said}"
+
+
+def t_red_is_red() -> None:
+    """A failing and a crashing test each fail the run: tried on a copy of this
+    command whose skeleton test meets a broken skeleton.py."""
+    with Place("my-ai-workflow", "tools/skeleton.py") as p:
+        for old, new in (("return unittest.skip(", "return (lambda _: lambda test: test)("),
+                         ("\nimport unittest\n", "\nimport no_such_module\n")):
+            p.edit("tools/skeleton.py", old, new)
+            rc, said = p.run("my-ai-workflow", "--run-tests", "skeleton.py")
+            assert rc == 1 and "not ok 1 - skeleton.py" in said and "0 passed, 1 failed" in said, f"rc {rc}: {said}"
+
+
+def t_help_and_version() -> None:
+    with Place() as p:
+        for tool in ("my-ai-workflow", "tools/check-door"):
+            path = ROOT / tool
+            build = hashlib.sha256(path.read_bytes()).hexdigest()[:12]
+            same(p.run(str(path), "--version"), (0, f"{path.name} {VERSION} (build {build})\n"))
+            rc, said = p.run(str(path), "--help")
+            assert rc == 0 and f"usage: {path.name} " in said and "Exit status:" in said, said
+
+
+def t_suite() -> None:
+    titles = [t for t, _ in TESTS]
+    same(sorted(titles), sorted(set(titles)))
+    same(sorted(fn.__name__ for _, fn in TESTS),
+         sorted(n for n, v in globals().items() if n.startswith("t_") and callable(v)))
+
+
+TESTS: list[tuple[str, Callable[[], None]]] = [
+    ("check-door: a design with six of the seven parts is refused, the missing one named", t_design_part_absent),
+    ("check-door: a part added to DOORS.md alone makes the old text fail", t_part_added_to_doors),
+    ("check-door: a record missing a field due at build is refused there and names its writer",
+     t_record_field_due_at_build),
+    ("check-door: a record of another format, on an unknown way or no JSON is refused", t_record_not_readable),
+    ("check-door: a step or way misspelled in DOORS.md is an error", t_doors_name_known_words),
+    ("check-door: an empty part and one out of order are refused, each named once", t_part_empty_or_moved),
+    ("check-door: two texts in one file are refused, a repeated subheading is not", t_two_texts_in_one_file),
+    ("check-door: a wrong type, file or step is said with what would be right", t_question_wrong),
+    ("DOORS.md: every type with parts accepts a text made of them", t_every_text_type),
+    ("skeleton.py: unittest skips the test and says what it waits for", t_skeleton_skips),
+    ("adapters: every rendered file matches SPEC.md and proof/scenarios.md", t_adapters_in_step),
+    ("the runner: --list, --titles, a filter, and each wrong call", t_runner),
+    ("the runner: a failing and a crashing test fail the run", t_red_is_red),
+    ("help and version: every command prints its usage and the hash of its bytes", t_help_and_version),
+    ("the suite: every test function in the run list once, every title unique", t_suite),
+]
+
+
+# ------------------------------------------------------------------ the runner
+
+def run_tests(tests: Sequence[tuple[str, Callable[[], None]]]) -> int:
+    """TAP for TESTS, then their count; a crash is a failure like any other."""
+    print(f"1..{len(tests)}", flush=True)
+    failed = 0
+    for k, (title, fn) in enumerate(tests, 1):
+        try:
+            fn()
+        except Exception as e:
+            failed += 1
+            said = str(e) if isinstance(e, AssertionError) and str(e) else traceback.format_exc()
+            print(f"not ok {k} - {title}")
+            print("".join(f"# {line}\n" for line in said.splitlines()), end="", flush=True)
+        else:
+            print(f"ok {k} - {title}", flush=True)
+    python = ".".join(str(n) for n in sys.version_info[:3])
+    print(f" >>> self-test (python {python}): {len(tests) - failed} passed, {failed} failed "
+          f"[{len(tests)} test{'' if len(tests) == 1 else 's'}]")
+    return EXIT_FAILED if failed else 0
+
+
+def run_titles(path: str) -> int:
+    """Run the tests whose titles the file PATH holds. A title no test has
+    fails the run: a gate never passes on a test that did not run."""
+    try:
+        want = [t for t in Path(path).read_text(encoding="utf-8").splitlines() if t.strip()]
+    except (OSError, UnicodeDecodeError) as e:
+        raise err("00001", f"--titles: cannot read {path}: {e}") from e
+    unknown = sorted(set(want) - {t for t, _ in TESTS})
+    rc = run_tests([(t, fn) for t, fn in TESTS if t in want])
+    for t in unknown:
+        print(f" >>> --titles: no test has the title {t!r}")
+    return EXIT_FAILED if unknown else rc
+
+
+def main(argv: Sequence[str]) -> int:
+    usage = (__doc__ or "").split("\n\n", 1)[1]
+    if not argv or argv[0] in ("-h", "--help"):
+        print(usage, end="")
+        return 0 if argv else EXIT_USAGE
+    if list(argv) == ["--version"]:
+        print(f"my-ai-workflow {VERSION} (build {build_id()})")
+        return 0
+    if argv[0] != "--run-tests":
+        raise err("00002", f"unknown: {argv[0]} -- my-ai-workflow --help lists what there is")
+    rest = list(argv[1:])
+    if rest == ["--list"]:
+        print("".join(f"{t}\t{fn.__name__}\n" for t, fn in TESTS), end="")
+        return 0
+    if rest[:1] == ["--titles"]:
+        if len(rest) != 2:
+            raise err("00003", f"--titles takes one file of test titles, got {len(rest) - 1}")
+        return run_titles(rest[1])
+    if len(rest) > 1 or rest[:1] and rest[0].startswith("-"):
+        raise err("00004", f"--run-tests takes one FILTER, --list or --titles <file>, got {' '.join(rest)}")
+    picked = [(t, fn) for t, fn in TESTS if not rest or rest[0] in t]
+    if not picked:
+        raise err("00005", f"no test title contains {rest[0]!r}")
+    return run_tests(picked)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        print("my-ai-workflow: interrupted", file=sys.stderr)
+        sys.exit(EXIT_INTERRUPT)
+    except Err as e:
+        print(f"ERROR {e.code} [{e.exit_code}]: {e.text}", file=sys.stderr)
+        sys.exit(e.exit_code)
+    except Exception as e:
+        fd, trace = tempfile.mkstemp(prefix="my-ai-workflow-trace.", suffix=".txt")
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            traceback.print_exc(file=fh)
+        print(f"ERROR 00006 [{EXIT_SOFTWARE}]: {type(e).__name__}: {e} (trace: {trace})", file=sys.stderr)
+        sys.exit(EXIT_SOFTWARE)
