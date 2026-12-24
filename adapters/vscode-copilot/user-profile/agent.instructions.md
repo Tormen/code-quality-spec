@@ -4,7 +4,7 @@ applyTo: "**"
 
 # How the agent works here
 
-<!-- rendered by tools/render-adapters from SPEC.md 7faeb2d0cb73; do not edit here -- edit the spec and re-render -->
+<!-- rendered by tools/render-adapters from SPEC.md 7418998a8e01; do not edit here -- edit the spec and re-render -->
 
 ## Principles, ranked -- every rule is an instance of one
 

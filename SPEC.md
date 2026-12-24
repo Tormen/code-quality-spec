@@ -249,17 +249,20 @@ they are applied in the edit, not remembered afterwards.
   and WHY for the caller, never HOW; an inline comment gives the non-obvious
   why; a comment that repeats the code is deleted; a comment that must be
   long to be complete says the unit is too complex. Every comment, help
-  line and README sentence is a CLAIM about behaviour: re-read in the SAME
-  edit that changes the behaviour, and run by the test suite when it is a
-  command. Design rationale lives next to the code it explains, once; other
-  places point at it; a commit message may carry a copy but is never its
-  only home.
+  line, config comment and README sentence is a CLAIM about behaviour (one
+  that cannot be kept true is not written): re-read in the SAME edit that
+  changes the behaviour, and run by the test suite when it is a command.
+  Design rationale lives next to the code it explains, once; other places
+  point at it; a commit message may carry a copy but is never its only home.
   *Test:* delete the comment -- is anything lost that the code does not say?
 - **boundary** -- external input (arguments, configuration, files, the
   network, another tool's output) is checked ONCE, where it enters; inside,
   invariants are asserted and a violation stops the run loudly -- a program
   that dies early tells no lies. Only REAL constraints reject: a bound that
-  protects nothing is widened.
+  protects nothing is widened. A value handed to a parser (a regex, a
+  keypath, a glob, a shell word, SQL) is read as structure wherever it holds
+  that parser's metacharacters, and answers plausibly: use its escape hatch
+  (`grep -e`, `--`, a parameter binding), and test with a value holding one.
   *Test:* no value validated at two depths; every rejection names what
   would break.
 - **crash-safe** -- a file is written as temp file + rename; a lock is an
