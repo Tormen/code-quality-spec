@@ -1,4 +1,4 @@
-# code-quality-spec
+# my-ai-workflow
 
 A portable, model-agnostic specification that an AI coding agent reads
 once and turns into three things for the harness it runs in: **memories**
