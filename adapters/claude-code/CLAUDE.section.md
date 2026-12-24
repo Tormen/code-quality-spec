@@ -1,6 +1,6 @@
 ## Principles, ranked -- every rule is an instance of one
 
-<!-- rendered by tools/render-adapters from SPEC.md 73b392551f53; do not edit here -- edit the spec and re-render -->
+<!-- rendered by tools/render-adapters from SPEC.md 784969c60fda; do not edit here -- edit the spec and re-render -->
 
 This section names what the checks below are instances of, so a case no
 check covers is still decided right. There are three tiers. The FLOOR is
@@ -137,7 +137,7 @@ carry the detail.
 
 ## CODE DESIGN: the checks, by the moment they fire
 
-<!-- rendered by tools/render-adapters from SPEC.md 73b392551f53; do not edit here -- edit the spec and re-render -->
+<!-- rendered by tools/render-adapters from SPEC.md 784969c60fda; do not edit here -- edit the spec and re-render -->
 
 ### BEFORE writing a unit (a function, class, module, verb or flag)
 
@@ -198,12 +198,19 @@ carry the detail.
   aggregated as high as possible -- one handler for a class of failures,
   not one per call; what nobody can act on crashes.
   *Test:* no guard repeated at two call sites.
-- **name** -- one concept, one word, across the whole tool; named for what
-  it does. A name that is hard to find means the unit does not do one clear
-  thing: fix the split, not the name. One NAME is one MEANING: every
-  consumer of a variable or flag is read before two uses of it are called
-  the same.
-  *Test:* a reader who sees ONLY the name guesses right.
+- **name** -- the name of anything (a variable, a configuration key, a
+  flag, a verb, a function, a file, a task, a design) is intuitive and has
+  one reading; too long beats too short (the user, 2026-12-24: "naming of
+  anything: Must be INTUITIVE and I prefer too VERBOSE than too short and
+  cryptic or 'mehrdeutig' like NEVER !"). It names what the thing holds or
+  does, never only a word about it: a key `NEVER` holding the file-name
+  patterns that are never sent reads as a switch; `FILE_SOURCES_BLACKLIST`
+  says what it holds. One concept, one term, across the whole tool. A name
+  that is hard to find means the unit does not do one clear thing: fix the
+  split, not the name. One NAME is one MEANING: every consumer of a
+  variable or flag is read before two uses of it are called the same.
+  *Test:* a reader who sees ONLY the name guesses right what it holds or
+  does.
 - **comment** -- says what the code cannot: the interface comment says WHAT
   and WHY for the caller, never HOW; an inline comment gives the non-obvious
   why; a comment that repeats the code is deleted; a comment that must be
