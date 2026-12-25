@@ -280,6 +280,158 @@ class Hold(unittest.TestCase):
         assert rc == 1 and "both need a key" in said, said
 
 
+ROLES = ("brainstorm", "design", "review", "tests", "build")
+ROLE_HEADINGS = ["You get", "You give", "How", "Learned"]
+ROLE_SPEC_HEADING = re.compile(r"^#{2,3}\s+(\d+(?:\.\d+)?)\.?\s+", re.M)
+ROLE_LOCAL_PATH = re.compile(
+    r"(?<![A-Za-z0-9_./-])(?:/(?:home|opt|srv|tmp|var|etc|mnt)/|/[A-Z][A-Za-z]+/|~/|[A-Za-z]:\\)"
+    r"|\b[A-Za-z0-9_.-]+\.local(?:\.[A-Za-z0-9_-]+)?\b"
+    r"|\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"
+)
+ROLE_REPO_PATH = re.compile(r"`((?:agents|tools)/[A-Za-z0-9_./-]+|SPEC\.md)`")
+ROLE_CHECK_DOOR = re.compile(r"tools/check-door\s+([A-Za-z]+)")
+
+
+def role_sections(text: str) -> list[tuple[str, str]]:
+    """Top-level ## sections of a role file: (heading, body)."""
+    out: list[tuple[str, list[str]]] = []
+    fence = ""
+    for line in text.splitlines():
+        m = re.match(r" {0,3}(`{3,}|~{3,})(.*)", line)
+        if fence:
+            if m and m[1].startswith(fence) and not m[2].strip():
+                fence = ""
+            if out:
+                out[-1][1].append(line)
+            continue
+        if m:
+            fence = m[1]
+            if out:
+                out[-1][1].append(line)
+            continue
+        if line.startswith("## "):
+            out.append((line[3:].strip(), []))
+        elif out:
+            out[-1][1].append(line)
+    return [(h, "\n".join(body).strip()) for h, body in out]
+
+
+def check_portable_set(root: Path) -> list[str]:
+    """Check that every role in ROOT/agents/ has the four headings, names only
+    existing SPEC sections, DOORS types and repo paths, and holds no local path
+    or site-only tool name."""
+    issues: list[str] = []
+    spec_text = (root / "SPEC.md").read_text(encoding="utf-8")
+    spec_ids = set(ROLE_SPEC_HEADING.findall(spec_text))
+    doors_text = (root / "agents/DOORS.md").read_text(encoding="utf-8")
+    door_blocks = {
+        b.splitlines()[0].strip(): b
+        for b in re.split(r"^## ", doors_text, flags=re.M)[1:]
+    }
+    door_text_types = {
+        name for name, b in door_blocks.items() if re.search(r"^\d+\. \*\*", b, flags=re.M)
+    }
+
+    for role in ROLES:
+        rel = f"agents/{role}.md"
+        path = root / rel
+        if not path.is_file():
+            issues.append(f"{rel}: missing file")
+            continue
+        text = path.read_text(encoding="utf-8")
+        lines = text.splitlines()
+        if not lines or not lines[0].startswith("# "):
+            issues.append(f"{rel}: missing '# ' title on line 1")
+        secs = role_sections(text)
+        heads = [h for h, _ in secs]
+        if heads != ROLE_HEADINGS:
+            issues.append(f"{rel}: headings {heads!r}, expected {ROLE_HEADINGS!r}")
+        for h, body in secs:
+            if not body:
+                issues.append(f"{rel}: empty section {h!r}")
+        for lineno, line in enumerate(lines, 1):
+            m = ROLE_LOCAL_PATH.search(line)
+            if m:
+                issues.append(f"{rel}:{lineno}: local or site-specific reference {m.group(0)!r}")
+        for m in ROLE_REPO_PATH.finditer(text):
+            ref = m.group(1)
+            if not (root / ref).is_file():
+                issues.append(f"{rel}: missing referenced file {ref!r}")
+        for m in ROLE_CHECK_DOOR.finditer(text):
+            dtype = m.group(1)
+            if dtype not in door_text_types:
+                issues.append(f"{rel}: check-door target {dtype!r} is not a text type with parts in agents/DOORS.md")
+        rules_m = re.search(r"^- \*\*Rules:\*\* (.+)$", text, flags=re.M)
+        if not rules_m:
+            issues.append(f"{rel}: missing '**Rules:**' line in You get")
+        else:
+            cited_specs = re.findall(r"`(\d+(?:\.\d+)?)`", rules_m.group(1))
+            if not cited_specs:
+                issues.append(f"{rel}: no SPEC.md section numbers listed under Rules")
+            for sid in cited_specs:
+                if sid not in spec_ids:
+                    issues.append(f"{rel}: missing SPEC.md section {sid!r}")
+        doors_m = re.search(r"^- \*\*Doors:\*\* (.+?)(?:\n  (.+))*$", text, flags=re.M)
+        if not doors_m:
+            issues.append(f"{rel}: missing '**Doors:**' line in You get")
+        else:
+            block = doors_m.group(0)
+            cited_doors = [d for d in re.findall(r"`([A-Z][A-Za-z]+)`", block)]
+            if not cited_doors:
+                issues.append(f"{rel}: no door types listed under Doors")
+            for dtype in cited_doors:
+                if dtype not in door_blocks:
+                    issues.append(f"{rel}: missing agents/DOORS.md type {dtype!r}")
+    return issues
+
+
+def t_roles_structure_and_portable_set() -> None:
+    """The five roles stand with their four headings, valid rules/doors/paths
+    and no local paths; invented violations in copies are refused."""
+    files = ("SPEC.md", "agents/DOORS.md", "tools/check-door", "tools/skeleton.py",
+             *(f"agents/{r}.md" for r in ROLES))
+    with Place(*files) as p:
+        same(check_portable_set(p.root), [])
+        # Missing heading or out of order
+        orig = (p.root / "agents/design.md").read_text(encoding="utf-8")
+        p.write("agents/design.md", orig.replace("## Learned", "## Notes"))
+        assert any("headings" in x for x in check_portable_set(p.root))
+        p.write("agents/design.md", orig)
+        # Planted local paths, site-only filenames and mail addresses (invented examples)
+        for bad in ("/home/alex/work/spec.md", "/Work/src/tool", "~/notes/plan.md",
+                    r"C:\work\notes.md", "DESIGN.local.md", "alex@example.com"):
+            p.write("agents/brainstorm.md",
+                    (ROOT / "agents/brainstorm.md").read_text(encoding="utf-8") + f"\nSee {bad}.\n")
+            got = check_portable_set(p.root)
+            assert any("local or site-specific" in x for x in got), f"{bad!r} not refused: {got}"
+        p.write("agents/brainstorm.md", (ROOT / "agents/brainstorm.md").read_text(encoding="utf-8"))
+        # Planted missing references (SPEC section, DOORS type, check-door target, repo file)
+        for role, old, new, want in (
+            ("agents/review.md", "`2.6`.", "`9.9`.", "missing SPEC.md section '9.9'"),
+            ("agents/tests.md", "`Blocked`.", "`Blueprint`.", "missing agents/DOORS.md type 'Blueprint'"),
+            ("agents/build.md", "tools/check-door Change", "tools/check-door Severity",
+             "check-door target 'Severity'"),
+            ("agents/brainstorm.md", "`tools/check-door Options",
+             "`tools/no-such-tool` and `tools/check-door Options",
+             "missing referenced file 'tools/no-such-tool'"),
+        ):
+            saved = (p.root / role).read_text(encoding="utf-8")
+            p.edit(role, old, new)
+            got = check_portable_set(p.root)
+            assert any(want in x for x in got), f"{want!r} not in {got}"
+            p.write(role, saved)
+
+
+def t_roles_lessons_placed() -> None:
+    """Each lesson from the design's role table sits in its own role."""
+    texts = {r: (ROOT / f"agents/{r}.md").read_text(encoding="utf-8").lower() for r in ROLES}
+    assert "outside -> in" in texts["design"] and "measure before designing a speed-up" in texts["design"]
+    assert "decision first in a question" in texts["design"] and "decision first in a question" in texts["brainstorm"]
+    assert "severities before counting" in texts["review"]
+    assert "own compartment only" in texts["tests"]
+    assert "see the test red on your own base before writing" in texts["build"]
+
+
 def t_adapters_in_step() -> None:
     """SPEC.md and proof/scenarios.md against every file rendered from them."""
     got = subprocess.run([sys.executable, "-B", str(ROOT / "tools/render-adapters"), "--check"],
@@ -345,6 +497,9 @@ TESTS: list[tuple[str, Callable[[], None]]] = [
     ("check-door: two texts in one file are refused, a repeated subheading is not", t_two_texts_in_one_file),
     ("check-door: a wrong type, file or step is said with what would be right", t_question_wrong),
     ("DOORS.md: every type with parts accepts a text made of them", t_every_text_type),
+    ("roles: the five roles pass portable-set checks, and planted local paths or missing refs fail",
+     t_roles_structure_and_portable_set),
+    ("roles: each lesson stands in the role it belongs to", t_roles_lessons_placed),
     ("skeleton.py: unittest skips the test and says what it waits for", t_skeleton_skips),
     ("adapters: every rendered file matches SPEC.md and proof/scenarios.md", t_adapters_in_step),
     ("the runner: --list, --titles, a filter, and each wrong call", t_runner),

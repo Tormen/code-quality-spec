@@ -24,6 +24,7 @@ which wins where two collide.
 | `notes/` | the reading notes behind `SOURCES.md`, one file per book, own words, page references |
 | `proof/scenarios.md` | one task per check and the observable that shows it fired; harness-neutral |
 | `agents/DOORS.md` | what one step of the work hands to the next: each text with its parts, and the record of the evidence |
+| `agents/<role>.md` | the five portable roles: `brainstorm`, `design`, `review`, `tests`, `build` (`You get`, `You give`, `How`, `Learned`) |
 | `tools/check-door` | refuses a handed-over text that lacks a part, naming it: `tools/check-door Design plan.md` |
 | `tools/skeleton.py` | marks a unittest test written before its code: skipped, saying what it waits for |
 | `my-ai-workflow` | the tests of these commands and texts: `./my-ai-workflow --run-tests` |
@@ -40,8 +41,9 @@ Rendered files are never edited by hand: edit `SPEC.md` or
   adapter for the harness it is in and how to prove the result.
 - **Claude Code, VS Code Copilot:** install and prove as the adapter's
   README says, in numbered steps.
-- **Hand work from one session to the next:** write the text with the
-  parts `agents/DOORS.md` lists for it, then run
+- **Hand work from one session to the next:** give each session its role
+  from `agents/{brainstorm,design,review,tests,build}.md`, write the text with
+  the parts `agents/DOORS.md` lists for it, then run
   `python3 tools/check-door <Type> <file>`.
 - **Another harness:** memory = sections 1-2, gates = section 3 in that
   harness's hook or pre-commit mechanism, proof = `proof/scenarios.md`
