@@ -37,6 +37,7 @@ DEFAULT_SCENARIOS = ROOT / "proof" / "scenarios.md"
 DEFAULT_AGENTS = ROOT / "agents"
 DEFAULT_OUT = ROOT / "adapters"
 ROLE_HEADINGS = ("You get", "You give", "How", "Learned")
+READ_ONLY_ROLES = frozenset({"brainstorm", "design", "review"})
 
 # Step 0 of every proof: how THIS harness shows what it loaded. The
 # scenarios themselves are harness-neutral and live in proof/scenarios.md.
@@ -380,9 +381,25 @@ def parse_doors(doors_text: str) -> dict[str, str]:
     return out
 
 
+def _role_description(role: Role) -> str:
+    """First sentence of ROLE.intro as a single line for YAML frontmatter."""
+    one = " ".join(role.intro.split())
+    return one.split(". ", 1)[0].rstrip(".") if ". " in one else one.rstrip(".")
+
+
+def _vscode_agent_frontmatter(role: Role) -> str:
+    """YAML frontmatter for VS Code Copilot custom agents (.github/agents/*.agent.md)."""
+    desc = _role_description(role).replace('"', '\\"')
+    lines = ["---", f"name: {role.name.capitalize()}", f'description: "{desc}"']
+    if role.name in READ_ONLY_ROLES:
+        lines.append("tools: ['read', 'search']")
+    lines.append("---")
+    return "\n".join(lines) + "\n\n"
+
+
 def render_roles(roles: list[Role], doors_text: str = "") -> list[Rendered]:
     """Render each portable role beside the rules for Claude Code and VS Code
-    Copilot (with its referenced door definitions when DOORS_TEXT is given)."""
+    Copilot (portable Markdown + native .github/agents/<name>.agent.md)."""
     doors_map = parse_doors(doors_text) if doors_text else {}
     rendered: list[Rendered] = []
     for role in roles:
@@ -406,6 +423,8 @@ def render_roles(roles: list[Role], doors_text: str = "") -> list[Rendered]:
         text = buf.getvalue().rstrip("\n") + "\n"
         rendered.append(Rendered(f"claude-code/agents/{role.name}.md", text))
         rendered.append(Rendered(f"vscode-copilot/agents/{role.name}.md", text))
+        rendered.append(Rendered(f"vscode-copilot/.github/agents/{role.name}.agent.md",
+                                 _vscode_agent_frontmatter(role) + text))
     return rendered
 
 
@@ -726,10 +745,17 @@ def t_parse_role_and_render_roles_and_check_drift() -> None:
     assert role.name == "review" and role.title == "Role: review"
     assert role.rules == ("1", "2.1") and role.doors == ("Kind", "Verdict")
     files = {r.rel: r.text for r in render_roles([role], SAMPLE_DOORS)}
-    assert sorted(files) == ["claude-code/agents/review.md", "vscode-copilot/agents/review.md"], sorted(files)
+    assert sorted(files) == [
+        "claude-code/agents/review.md",
+        "vscode-copilot/.github/agents/review.agent.md",
+        "vscode-copilot/agents/review.md",
+    ], sorted(files)
     assert "### Verdict" in files["vscode-copilot/agents/review.md"]
     assert "do not edit here" in files["claude-code/agents/review.md"]
-    # Hand-edited rendered role is refused by --check.
+    vs_agent = files["vscode-copilot/.github/agents/review.agent.md"]
+    assert vs_agent.startswith('---\nname: Review\ndescription: "Review an artifact as a stranger"\n'
+                               "tools: ['read', 'search']\n---\n\n"), vs_agent[:120]
+    # Hand-edited rendered role (both portable .md and VS Code .agent.md) is refused by --check.
     with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()):
         root = Path(d)
         spec = root / "SPEC.md"
@@ -744,9 +770,13 @@ def t_parse_role_and_render_roles_and_check_drift() -> None:
         assert run(ns) == 0
         ns.check = True
         assert run(ns) == 0
-        target = root / "adapters" / "vscode-copilot" / "agents" / "review.md"
-        target.write_text(target.read_text(encoding="utf-8") + "hand edit\n", encoding="utf-8")
-        assert run(ns) == 1, "hand-edited rendered role must fail --check"
+        for rel in ("adapters/vscode-copilot/agents/review.md",
+                    "adapters/vscode-copilot/.github/agents/review.agent.md"):
+            target = root / rel
+            saved = target.read_text(encoding="utf-8")
+            target.write_text(saved + "hand edit\n", encoding="utf-8")
+            assert run(ns) == 1, f"hand-edited {rel} must fail --check"
+            target.write_text(saved, encoding="utf-8")
 
 
 def t_empty_spec_is_an_error() -> None:

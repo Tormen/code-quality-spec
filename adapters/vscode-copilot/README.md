@@ -21,13 +21,18 @@ Copies go stale; re-copy after every render.
 
 ## Install for one repository
 
-1. Copy `.github/` and `AGENTS.md` to the repository root, paths kept.
+1. Copy `.github/` (which carries `copilot-instructions.md`, `instructions/`
+   and custom agents in `.github/agents/*.agent.md`) and `AGENTS.md` to the
+   repository root, paths kept.
 2. Copy `.pre-commit-config.yaml`; `pip install pre-commit`;
    `pre-commit install`. Adjust the ruff selection and the pyright call to
    the project; drop the `render-adapters --check` hook unless the
    repository carries the spec itself.
 
 A repository's files are applied in addition to the profile's, not instead.
+Custom agents in `.github/agents/*.agent.md` appear in VS Code's Agent
+dropdown (`Brainstorm`, `Design`, `Review`, `Tests`, `Build`); read-only roles
+(`Brainstorm`, `Design`, `Review`) restrict `tools` to `['read', 'search']`.
 
 ## Prove it
 
@@ -63,5 +68,21 @@ that ignores its memory still cannot commit the violation.
 ## Limits
 
 File names, `applyTo`, `chat.instructionsFilesLocations`, the prompts
-folder and the references list are Copilot's mechanisms as of mid-2026
-and change often; the render script keeps the file names in one place.
+folder, `.github/agents/*.agent.md` and the references list are Copilot's
+mechanisms as of late 2026 and change often; the render script keeps the
+file names in one place.
+
+## Learned
+
+### 2026-12-25 14:56  #FROM:https://code.visualstudio.com/docs/copilot/chat/chat-modes and https://code.visualstudio.com/docs/copilot/customization/overview (articles dated 2026-12-15)
+
+- VS Code Copilot discovers workspace custom agents in `.github/agents/<name>.agent.md`
+  (YAML frontmatter with `name`, `description` and optional `tools`, followed by
+  the Markdown instructions body).
+- Read-only roles restrict `tools: ['read', 'search']`; roles that edit files
+  and run tests omit a restricted `tools` list.
+- In the Copilot harness, a selected custom agent's instructions are added to
+  project custom instructions (`copilot-instructions.md` and
+  `.github/instructions/*.instructions.md`) and take precedence if they conflict.
+- The legacy Local harness is deprecated (scheduled for removal February 2027);
+  the Copilot harness is the target for new custom agents.
