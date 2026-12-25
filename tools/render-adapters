@@ -34,7 +34,9 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 DEFAULT_SPEC = ROOT / "SPEC.md"
 DEFAULT_SCENARIOS = ROOT / "proof" / "scenarios.md"
+DEFAULT_AGENTS = ROOT / "agents"
 DEFAULT_OUT = ROOT / "adapters"
+ROLE_HEADINGS = ("You get", "You give", "How", "Learned")
 
 # Step 0 of every proof: how THIS harness shows what it loaded. The
 # scenarios themselves are harness-neutral and live in proof/scenarios.md.
@@ -304,6 +306,110 @@ def render_proof(harness: str, scenarios: str, runs: str = "") -> str:
 
 
 @dataclass(frozen=True)
+class Role:
+    """One portable role parsed from agents/<name>.md."""
+
+    name: str
+    title: str
+    intro: str
+    sections: tuple[tuple[str, str], ...]
+    rules: tuple[str, ...]
+    doors: tuple[str, ...]
+
+
+def parse_role(text: str) -> Role:
+    """Parse a portable role Markdown file (# Role: <name> + You get, You give,
+    How, Learned) into a Role."""
+    lines = text.splitlines()
+    title = ""
+    start_idx = 0
+    for idx, line in enumerate(lines):
+        if line.strip():
+            if not line.startswith("# "):
+                raise err("00008", "role text must start with a '# ' title")
+            title = line[2:].strip()
+            start_idx = idx + 1
+            break
+    if not title:
+        raise err("00008", "role text has no '# ' title")
+    if title.lower().startswith("role:"):
+        name = title.split(":", 1)[1].strip().lower()
+    else:
+        name = title.split()[-1].strip().lower()
+
+    intro_lines: list[str] = []
+    sec_list: list[tuple[str, list[str]]] = []
+    fence = ""
+    for line in lines[start_idx:]:
+        m = re.match(r" {0,3}(`{3,}|~{3,})(.*)", line)
+        if fence:
+            if m and m[1].startswith(fence) and not m[2].strip():
+                fence = ""
+            (sec_list[-1][1] if sec_list else intro_lines).append(line)
+            continue
+        if m:
+            fence = m[1]
+            (sec_list[-1][1] if sec_list else intro_lines).append(line)
+            continue
+        if line.startswith("## "):
+            sec_list.append((line[3:].strip(), []))
+        else:
+            (sec_list[-1][1] if sec_list else intro_lines).append(line)
+
+    heads = tuple(h for h, _ in sec_list)
+    if heads != ROLE_HEADINGS:
+        raise err("00009", f"role {name!r} headings {list(heads)!r}, expected {list(ROLE_HEADINGS)!r}")
+    sections = tuple((h, "\n".join(body).strip()) for h, body in sec_list)
+    for h, body in sections:
+        if not body:
+            raise err("00009", f"role {name!r} has empty section {h!r}")
+
+    rules_m = re.search(r"^- \*\*Rules:\*\* (.+)$", text, flags=re.M)
+    rules = tuple(re.findall(r"`(\d+(?:\.\d+)?)`", rules_m.group(1))) if rules_m else ()
+    doors_m = re.search(r"^- \*\*Doors:\*\* (.+?)(?:\n  (.+))*$", text, flags=re.M)
+    doors = tuple(re.findall(r"`([A-Z][A-Za-z]+)`", doors_m.group(0))) if doors_m else ()
+    return Role(name, title, "\n".join(intro_lines).strip(), sections, rules, doors)
+
+
+def parse_doors(doors_text: str) -> dict[str, str]:
+    """Split agents/DOORS.md into {TypeName: body} at level-2 headings."""
+    out: dict[str, str] = {}
+    for block in re.split(r"^## ", doors_text, flags=re.M)[1:]:
+        head, _, rest = block.partition("\n")
+        out[head.strip()] = rest.strip()
+    return out
+
+
+def render_roles(roles: list[Role], doors_text: str = "") -> list[Rendered]:
+    """Render each portable role beside the rules for Claude Code and VS Code
+    Copilot (with its referenced door definitions when DOORS_TEXT is given)."""
+    doors_map = parse_doors(doors_text) if doors_text else {}
+    rendered: list[Rendered] = []
+    for role in roles:
+        stamp = (
+            f"<!-- rendered by tools/render-adapters from agents/{role.name}.md; "
+            f"do not edit here -- edit agents/{role.name}.md and re-render -->\n\n"
+        )
+        buf = io.StringIO()
+        buf.write(f"# {role.title}\n\n")
+        buf.write(stamp)
+        if role.intro:
+            buf.write(role.intro + "\n\n")
+        for heading, body in role.sections:
+            buf.write(f"## {heading}\n\n{body}\n\n")
+        if doors_map and role.doors:
+            buf.write("## Doors\n\n")
+            for dtype in role.doors:
+                if dtype not in doors_map:
+                    raise err("00010", f"role {role.name!r} names unknown door {dtype!r}")
+                buf.write(f"### {dtype}\n\n{doors_map[dtype]}\n\n")
+        text = buf.getvalue().rstrip("\n") + "\n"
+        rendered.append(Rendered(f"claude-code/agents/{role.name}.md", text))
+        rendered.append(Rendered(f"vscode-copilot/agents/{role.name}.md", text))
+    return rendered
+
+
+@dataclass(frozen=True)
 class Rendered:
     """One output file: its path relative to the adapters directory and text."""
 
@@ -311,18 +417,35 @@ class Rendered:
     text: str
 
 
-def render_all(spec_text: str, sections: Iterable[str], scenarios: str, out_dir: Path) -> list[Rendered]:
+def load_roles(agents_dir: Path | None) -> tuple[list[Role], str]:
+    """Read role files and DOORS.md from AGENTS_DIR when present."""
+    if agents_dir is None or not agents_dir.is_dir():
+        return [], ""
+    doors_path = agents_dir / "DOORS.md"
+    doors_text = doors_path.read_text(encoding="utf-8") if doors_path.is_file() else ""
+    roles: list[Role] = []
+    for p in sorted(agents_dir.glob("*.md")):
+        if p.name == "DOORS.md":
+            continue
+        roles.append(parse_role(p.read_text(encoding="utf-8")))
+    return roles, doors_text
+
+
+def render_all(spec_text: str, sections: Iterable[str], scenarios: str, out_dir: Path,
+               agents_dir: Path | None = None) -> list[Rendered]:
     """Every rendered file, for every adapter this script knows; a PROOF.md keeps the runs on disk."""
     def proof(harness: str) -> Rendered:
         rel = f"{harness}/PROOF.md"
         target = out_dir / rel
         on_disk = target.read_text(encoding="utf-8") if target.exists() else None
         return Rendered(rel, render_proof(harness, scenarios, recorded_runs(on_disk)))
+    roles, doors_text = load_roles(agents_dir)
     return [
         Rendered("claude-code/CLAUDE.section.md", render_claude_memory(spec_text, sections)),
         proof("claude-code"),
         *render_copilot(spec_text),
         proof("vscode-copilot"),
+        *render_roles(roles, doors_text),
     ]
 
 
@@ -333,6 +456,7 @@ def write_atomic(path: Path, text: str) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
             f.write(text)
+        os.chmod(tmp, 0o644)
         os.replace(tmp, path)
     except BaseException:
         if os.path.exists(tmp):
@@ -358,7 +482,11 @@ def run(args: argparse.Namespace) -> int:
         scenarios = Path(args.scenarios).read_text(encoding="utf-8")
     except OSError as e:
         raise err("00007", f"cannot read the scenarios: {args.scenarios} ({e.strerror})") from e
-    rendered = render_all(spec_text, wanted, scenarios, out_dir)
+    agents_opt = getattr(args, "agents", "")
+    agents_dir = Path(agents_opt) if agents_opt else spec_path.parent / "agents"
+    if agents_opt and not agents_dir.is_dir():
+        raise err("00011", f"cannot read agents directory: {agents_dir}")
+    rendered = render_all(spec_text, wanted, scenarios, out_dir, agents_dir if agents_dir.is_dir() else None)
     differ: list[str] = []
     for r in rendered:
         target = out_dir / r.rel
@@ -557,6 +685,70 @@ def t_render_keeps_the_recorded_runs() -> None:
         assert "- **name**" in text, "and the new scenario is in"
 
 
+SAMPLE_ROLE = """# Role: review
+
+Review an artifact as a stranger.
+
+## You get
+
+- A `Kind` and the artifact.
+- **Rules:** `SPEC.md` sections `1`, `2.1`.
+- **Doors:** `agents/DOORS.md` -- `Kind`, `Verdict`.
+
+## You give
+
+- A `Verdict`.
+
+## How
+
+1. Check every claim.
+
+## Learned
+
+- Check severities before counting.
+"""
+
+SAMPLE_DOORS = """# Doors
+
+## Kind
+
+- **design** -- buildable?
+
+## Verdict
+
+1. **Kind** -- a `Kind`
+2. **Passed** -- `yes` or `no`
+"""
+
+
+def t_parse_role_and_render_roles_and_check_drift() -> None:
+    role = parse_role(SAMPLE_ROLE)
+    assert role.name == "review" and role.title == "Role: review"
+    assert role.rules == ("1", "2.1") and role.doors == ("Kind", "Verdict")
+    files = {r.rel: r.text for r in render_roles([role], SAMPLE_DOORS)}
+    assert sorted(files) == ["claude-code/agents/review.md", "vscode-copilot/agents/review.md"], sorted(files)
+    assert "### Verdict" in files["vscode-copilot/agents/review.md"]
+    assert "do not edit here" in files["claude-code/agents/review.md"]
+    # Hand-edited rendered role is refused by --check.
+    with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()):
+        root = Path(d)
+        spec = root / "SPEC.md"
+        spec.write_text(SAMPLE_SPEC, encoding="utf-8")
+        scen = root / "scenarios.md"
+        scen.write_text(SAMPLE_SCENARIOS, encoding="utf-8")
+        (root / "agents").mkdir()
+        (root / "agents" / "DOORS.md").write_text(SAMPLE_DOORS, encoding="utf-8")
+        (root / "agents" / "review.md").write_text(SAMPLE_ROLE, encoding="utf-8")
+        ns = argparse.Namespace(spec=str(spec), scenarios=str(scen), agents=str(root / "agents"),
+                                out=str(root / "adapters"), sections="1,2.1", check=False, verbose=False)
+        assert run(ns) == 0
+        ns.check = True
+        assert run(ns) == 0
+        target = root / "adapters" / "vscode-copilot" / "agents" / "review.md"
+        target.write_text(target.read_text(encoding="utf-8") + "hand edit\n", encoding="utf-8")
+        assert run(ns) == 1, "hand-edited rendered role must fail --check"
+
+
 def t_empty_spec_is_an_error() -> None:
     try:
         parse_spec("no headings here\n")
@@ -577,6 +769,7 @@ TESTS: list[tuple[str, Callable[[], None]]] = [
     ("proof has step0 then scenarios", t_proof_has_step0_then_scenarios),
     ("check reports drift and write fixes it", t_check_reports_drift_and_write_fixes_it),
     ("render keeps the recorded runs", t_render_keeps_the_recorded_runs),
+    ("parse_role and render_roles detect hand-edited role drift", t_parse_role_and_render_roles_and_check_drift),
     ("empty spec is an error", t_empty_spec_is_an_error),
 ]
 
@@ -612,6 +805,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     p.add_argument("--check", action="store_true", help="render to memory and exit 1 if any file on disk differs")
     p.add_argument("--spec", default=str(DEFAULT_SPEC), help="the spec to render from (default: SPEC.md beside tools/)")
     p.add_argument("--scenarios", default=str(DEFAULT_SCENARIOS), help="the proof scenarios (default: proof/scenarios.md)")
+    p.add_argument("--agents", default="", help="the portable roles directory (default: agents/ beside SPEC.md if present)")
     p.add_argument("--out", default=str(DEFAULT_OUT), help="the adapters directory to write into (default: adapters/)")
     p.add_argument("--sections", default=",".join(CLAUDE_SECTIONS),
                    help=f"spec sections for the Claude Code memory (default: {','.join(CLAUDE_SECTIONS)})")

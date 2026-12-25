@@ -30,12 +30,12 @@ which wins where two collide.
 | `tools/check-public` | refuses a private term, home path or mail address in public files without printing the term |
 | `tools/skeleton.py` | marks a unittest test written before its code: skipped, saying what it waits for |
 | `my-ai-workflow` | the tests of these commands and texts: `./my-ai-workflow --run-tests` |
-| `tools/render-adapters` | renders every adapter from the spec; `--check` fails on a stale or hand-edited rendered file |
-| `adapters/claude-code/` | Claude Code: memory section, `gate.py` + settings snippet, `PROOF.md`, README |
-| `adapters/vscode-copilot/` | VS Code Copilot: repository set and user-profile set, pre-commit config, `PROOF.md`, README |
+| `tools/render-adapters` | renders every adapter (rules, proofs and roles) from `SPEC.md`, `proof/scenarios.md` and `agents/`; `--check` fails on drift |
+| `adapters/claude-code/` | Claude Code: memory section, rendered roles (`agents/`), `gate.py` + settings snippet, `PROOF.md`, README |
+| `adapters/vscode-copilot/` | VS Code Copilot: repository set, user-profile set, rendered roles (`agents/`), pre-commit config, `PROOF.md`, README |
 
-Rendered files are never edited by hand: edit `SPEC.md` or
-`proof/scenarios.md`, run `python3 tools/render-adapters`.
+Rendered files are never edited by hand: edit `SPEC.md`,
+`proof/scenarios.md` or `agents/`, run `python3 tools/render-adapters`.
 
 ## Use
 

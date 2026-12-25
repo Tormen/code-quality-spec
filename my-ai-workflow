@@ -812,10 +812,16 @@ def t_check_hands_standalone_cli() -> None:
 
 
 def t_adapters_in_step() -> None:
-    """SPEC.md and proof/scenarios.md against every file rendered from them."""
+    """SPEC.md, proof/scenarios.md and agents/*.md against every file rendered
+    from them, plus render-adapters' own test suite (including hand-edited
+    rendered role drift)."""
     got = subprocess.run([sys.executable, "-B", str(ROOT / "tools/render-adapters"), "--check"],
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60, check=False)
-    same((got.returncode, got.stdout.decode("utf-8")[:7]), (0, "in sync"))
+    out = got.stdout.decode("utf-8")
+    same((got.returncode, out.startswith("in sync (23/23")), (0, True))
+    suite = subprocess.run([sys.executable, "-B", str(ROOT / "tools/render-adapters"), "--run-tests"],
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60, check=False)
+    same(suite.returncode, 0)
 
 
 def t_runner() -> None:

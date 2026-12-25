@@ -2,9 +2,9 @@
 
 Memory = a section of `CLAUDE.md`, gates = hooks in `settings.json`,
 proof = a scenario list run once per Claude Code version.
-`CLAUDE.section.md` and `PROOF.md` are rendered from `SPEC.md` and
-`proof/scenarios.md` -- edit those and re-render, never the rendered
-files. `hooks/gate.py`, `settings.snippet.json` and this README are
+`CLAUDE.section.md`, `PROOF.md` and `agents/*.md` are rendered from `SPEC.md`,
+`proof/scenarios.md` and `agents/` -- edit those and re-render, never the
+rendered files. `hooks/gate.py`, `settings.snippet.json` and this README are
 written by hand.
 
 ## Install

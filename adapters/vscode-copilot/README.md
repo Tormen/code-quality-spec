@@ -1,10 +1,9 @@
 # VS Code Copilot adapter
 
 Memory = instruction files, gates = a pre-commit configuration, proof = a
-scenario list run once per Copilot version. Everything under `.github/`,
-`AGENTS.md` and `user-profile/` is rendered from `SPEC.md` -- edit the
-spec and re-render, never these files. `.pre-commit-config.yaml` and this
-README are written by hand.
+scenario list run once per Copilot version. Everything under `.github/`, `AGENTS.md`, `user-profile/` and `agents/` is
+rendered from `SPEC.md` and `agents/` -- edit the sources and re-render, never
+these files. `.pre-commit-config.yaml` and this README are written by hand.
 
 ## Install for every workspace (the usual choice)
 
