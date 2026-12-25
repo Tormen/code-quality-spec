@@ -26,6 +26,7 @@ which wins where two collide.
 | `agents/DOORS.md` | what one step of the work hands to the next: each text with its parts, and the record of the evidence |
 | `agents/<role>.md` | the five portable roles: `brainstorm`, `design`, `review`, `tests`, `build` (`You get`, `You give`, `How`, `Learned`) |
 | `tools/check-door` | refuses a handed-over text that lacks a part, naming it: `tools/check-door Design plan.md` |
+| `tools/check-public` | refuses a private term, home path or mail address in public files without printing the term |
 | `tools/skeleton.py` | marks a unittest test written before its code: skipped, saying what it waits for |
 | `my-ai-workflow` | the tests of these commands and texts: `./my-ai-workflow --run-tests` |
 | `tools/render-adapters` | renders every adapter from the spec; `--check` fails on a stale or hand-edited rendered file |

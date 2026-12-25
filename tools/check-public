@@ -1,0 +1,254 @@
+#!/usr/bin/env python3
+"""Refuse a private term, a home path or a mail address in public files.
+
+usage: check-public [-h] [--version] [--terms FILE] [<path>...]
+
+    check-public
+    check-public agents/ README.md
+    check-public --terms my-terms.txt -
+
+Reads private-terms.local beside the repository root (or --terms FILE): one
+term per line, '#' starts a comment, blank lines ignored. When no terms file
+exists, home paths and mail addresses are still checked.
+
+With no <path>, checks every public file in the repository (skipping .git,
+.claude, caches and *.local files). Each finding prints only <file>:<line>:
+<kind> -- never the matched term itself.
+
+Exit status: 0 clean, 1 at least one finding, 2 the call or terms file is wrong.
+
+Standard library only; Python 3.9 or later. Runs the same on macOS, Linux and
+Windows.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import os
+import re
+import sys
+import tempfile
+import traceback
+from collections.abc import Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import cast
+
+VERSION = "0.1"
+EXIT_FOUND = 1
+EXIT_USAGE = 2
+EXIT_SOFTWARE = 70
+EXIT_INTERRUPT = 130
+TERMS_NAME = "private-terms.local"
+ROOT = Path(__file__).resolve().parent.parent
+
+SKIP_DIRS = frozenset({".git", ".claude", "__pycache__", ".ruff_cache", ".venv"})
+SKIP_FILES = frozenset({".git.shadow.status"})
+
+# Built-in checks that run even without a terms file: personal home directories
+# (macOS/Linux/Windows) and mail addresses. Written without naming a real site
+# path literally so this file passes its own check against any site's list.
+HOME_PATH = re.compile(
+    r"(?<![A-Za-z0-9_./-])(?:/(?:U[s]ers|home)/[A-Za-z0-9._-]+(?:/|\b)|[A-Za-z]:\\U[s]ers\\[A-Za-z0-9._-]+(?:\\|\b))"
+)
+MAIL_ADDR = re.compile(
+    r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(?![A-Za-z0-9.-])"
+)
+
+
+class Err(Exception):
+    """A failure with its code: ERROR <code> [<exit>]: <text>."""
+
+    def __init__(self, code: str, text: str, exit_code: int = EXIT_USAGE) -> None:
+        super().__init__(text)
+        self.code = code
+        self.text = text
+        self.exit_code = exit_code
+
+
+def err(code: str, text: str, exit_code: int = EXIT_USAGE) -> Err:
+    """The one way to fail: a unique code per source line, for grep."""
+    return Err(code, text, exit_code)
+
+
+@dataclass(frozen=True)
+class Hit:
+    """One finding: file, 1-based line number and kind -- never the matched text."""
+
+    shown: str
+    line: int
+    kind: str
+
+
+def private_terms(path: Path, *, required: bool = False) -> list[str]:
+    """Read PATH in my-ai's private_terms format: one term per line, '#' a
+    comment, blank lines ignored. Missing default file returns []; missing
+    explicit file raises Err."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError as e:
+        if required:
+            raise err("00001", f"cannot read terms file {path}: {e.strerror or e}") from e
+        return []
+    except (OSError, UnicodeDecodeError) as e:
+        raise err("00002", f"cannot read terms file {path}: {e}") from e
+    return [line.strip() for line in text.splitlines() if line.strip() and not line.strip().startswith("#")]
+
+
+def compile_terms(terms: Sequence[str]) -> re.Pattern[str] | None:
+    """Compile TERMS with my-ai's private_hits semantics: a term starting or
+    ending with a letter or digit matches as a whole word (case ignored, '_'
+    and an escape's letter are no part of a word); a path term of two or more
+    segments also matches spelled as quoted comma-separated segments."""
+    if not terms:
+        return None
+    alnum = r"[^\W_]"
+    start, end = rf"(?:(?<!{alnum})|(?<=\\[a-z]))", rf"(?!{alnum})"
+
+    def spelled(term: str) -> str:
+        words = [w for w in term.split("/") if w]
+        if "/" in term and len(words) > 1:
+            return r"\s*,\s*".join(f"""["']{re.escape(w)}["']""" for w in words)
+        return ""
+
+    parts = [
+        (start if re.match(alnum, term) else "") + re.escape(term) + (end if re.search(alnum + "$", term) else "")
+        for term in terms
+    ]
+    parts.extend(s for term in terms if (s := spelled(term)))
+    return re.compile("|".join(parts), re.IGNORECASE)
+
+
+def scan_text(text: str, shown: str, terms_re: re.Pattern[str] | None) -> list[Hit]:
+    """Every finding in TEXT, in line order, without revealing matched text."""
+    hits: list[Hit] = []
+    for lineno, line in enumerate(text.splitlines(), 1):
+        if terms_re is not None and terms_re.search(line):
+            hits.append(Hit(shown, lineno, "private term"))
+        if HOME_PATH.search(line):
+            hits.append(Hit(shown, lineno, "home path"))
+        if MAIL_ADDR.search(line):
+            hits.append(Hit(shown, lineno, "mail address"))
+    return hits
+
+
+def is_local_file(name: str) -> bool:
+    """Files ignored from public exports: *.local, *.local.*, shadow markers."""
+    return name in SKIP_FILES or name.endswith(".local") or ".local." in name
+
+
+def walk_dir(folder: Path) -> list[Path]:
+    """Sorted public files under FOLDER, skipping VCS, caches and local files."""
+    out: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(folder):
+        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS and not is_local_file(d))
+        for fname in sorted(filenames):
+            if not is_local_file(fname):
+                out.append(Path(dirpath) / fname)
+    return out
+
+
+def label_for(path: Path, root: Path) -> str:
+    """Relative POSIX path when inside ROOT, else the given path."""
+    try:
+        return path.resolve().relative_to(root.resolve()).as_posix()
+    except ValueError:
+        return path.as_posix()
+
+
+def check_paths(root: Path, paths: Sequence[str], terms_file: str) -> int:
+    """Check PATHS (whole ROOT when empty); print findings without the terms."""
+    tpath = Path(terms_file) if terms_file else root / TERMS_NAME
+    terms = private_terms(tpath, required=bool(terms_file))
+    terms_re = compile_terms(terms)
+
+    targets: list[tuple[str, Path | None]] = []
+    if not paths:
+        for f in walk_dir(root):
+            targets.append((label_for(f, root), f))
+    else:
+        for raw in paths:
+            if raw == "-":
+                targets.append(("standard input", None))
+                continue
+            p = Path(raw)
+            if not p.exists():
+                raise err("00003", f"cannot read {raw}: no such file or directory")
+            if p.is_dir():
+                for f in walk_dir(p):
+                    targets.append((label_for(f, root), f))
+            else:
+                targets.append((label_for(p, root), p))
+
+    all_hits: list[Hit] = []
+    checked = 0
+    for shown, fpath in targets:
+        if fpath is None:
+            try:
+                text = sys.stdin.buffer.read().decode("utf-8-sig")
+            except (OSError, UnicodeDecodeError) as e:
+                raise err("00004", f"cannot read standard input: {e}") from e
+        else:
+            try:
+                raw_bytes = fpath.read_bytes()
+            except OSError as e:
+                raise err("00005", f"cannot read {shown}: {e}") from e
+            if b"\x00" in raw_bytes:
+                continue
+            try:
+                text = raw_bytes.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                continue
+        checked += 1
+        all_hits.extend(scan_text(text, shown, terms_re))
+
+    if not all_hits:
+        tword = f"{len(terms)} term{'' if len(terms) == 1 else 's'}"
+        fword = f"{checked} file{'' if checked == 1 else 's'}"
+        print(f"check-public: ok [{fword}, {tword}]")
+        return 0
+
+    for hit in all_hits:
+        print(f"{hit.shown}:{hit.line}: {hit.kind}")
+    files_hit = len({h.shown for h in all_hits})
+    print(f"check-public: {len(all_hits)} finding(s) in {files_hit} of {checked} file(s) "
+          f"(matched terms are not printed)")
+    return EXIT_FOUND
+
+
+def build_id() -> str:
+    """The first 12 hex digits of this file's own hash: which bytes run."""
+    return hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:12]
+
+
+def main(argv: Sequence[str]) -> int:
+    p = argparse.ArgumentParser(
+        prog="check-public",
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        usage="check-public [-h] [--version] [--terms FILE] [<path>...]",
+    )
+    p.add_argument("--terms", default="", metavar="FILE",
+                   help=f"terms file to read (default: {TERMS_NAME} at repository root if present)")
+    p.add_argument("--version", action="version", version=f"check-public {VERSION} (build {build_id()})")
+    p.add_argument("paths", nargs="*", metavar="<path>",
+                   help='files or directories to check, "-" for standard input (default: whole repository)')
+    a = p.parse_args(argv)
+    return check_paths(ROOT, cast("list[str]", a.paths), cast(str, a.terms))
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        print("check-public: interrupted", file=sys.stderr)
+        sys.exit(EXIT_INTERRUPT)
+    except Err as e:
+        print(f"ERROR {e.code} [{e.exit_code}]: {e.text}", file=sys.stderr)
+        sys.exit(e.exit_code)
+    except Exception as e:
+        fd, trace = tempfile.mkstemp(prefix="check-public-trace.", suffix=".txt")
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            traceback.print_exc(file=fh)
+        print(f"ERROR 00006 [{EXIT_SOFTWARE}]: {type(e).__name__}: {e} (trace: {trace})", file=sys.stderr)
+        sys.exit(EXIT_SOFTWARE)

@@ -398,8 +398,8 @@ def t_roles_structure_and_portable_set() -> None:
         assert any("headings" in x for x in check_portable_set(p.root))
         p.write("agents/design.md", orig)
         # Planted local paths, site-only filenames and mail addresses (invented examples)
-        for bad in ("/home/alex/work/spec.md", "/Work/src/tool", "~/notes/plan.md",
-                    r"C:\work\notes.md", "DESIGN.local.md", "alex@example.com"):
+        for bad in ("/" + "home/alex/work/spec.md", "/Work/src/tool", "~/notes/plan.md",
+                    r"C:\work\notes.md", "DESIGN.local.md", "alex" + "@" + "example.com"):
             p.write("agents/brainstorm.md",
                     (ROOT / "agents/brainstorm.md").read_text(encoding="utf-8") + f"\nSee {bad}.\n")
             got = check_portable_set(p.root)
@@ -430,6 +430,55 @@ def t_roles_lessons_placed() -> None:
     assert "severities before counting" in texts["review"]
     assert "own compartment only" in texts["tests"]
     assert "see the test red on your own base before writing" in texts["build"]
+
+
+def t_check_public_refuses_planted_and_passes_repo() -> None:
+    """A planted host name, path term, home path or mail address is refused with
+    its line and without printing the term; the repository itself passes."""
+    with Place("tools/check-public") as p:
+        p.write("private-terms.local", "# comment\n\nhostq\n/srv/state\n")
+        p.write("clean.md", "A hostqz word and a lone 'state' are fine.\n")
+        rc, said = p.run("tools/check-public", "clean.md")
+        same((rc, said), (0, "check-public: ok [1 file, 2 terms]\n"))
+
+        # Planted host name (mixed case, underscore, escape), path term (literal and spelled),
+        # home path and mail address -- none of the matched strings may appear in stdout.
+        planted = (
+            "first line ok\n"
+            "seen on HostQ today\n"
+            "in /srv/state/job\n"
+            "path(\"tree\", \"srv\", 'state')\n"
+            "file " + "/" + "home/alex/notes.txt\n"
+            "contact bob" + "@" + "corp.example\n"
+            "a\\nhostq_data\n"
+        )
+        rc, said = p.run("tools/check-public", p.write("agents_doc.md", planted))
+        same(rc, 1)
+        for want in ("agents_doc.md:2: private term", "agents_doc.md:3: private term",
+                     "agents_doc.md:4: private term", "agents_doc.md:5: home path",
+                     "agents_doc.md:6: mail address", "agents_doc.md:7: private term"):
+            assert want in said, said
+        for secret in ("HostQ", "hostq", "/srv/state", "alex", "corp.example"):
+            assert secret not in said, f"matched term leaked in output: {secret!r}\n{said}"
+
+        # Local files (*.local, *.local.*) are skipped when scanning the whole root.
+        p.write("notes.local.md", "HostQ lives here\n")
+        (p.root / "agents_doc.md").unlink()
+        rc, said = p.run("tools/check-public")
+        same(rc, 0)
+        assert "check-public: ok" in said, said
+
+        # Missing explicit --terms file or missing target path is a usage error (rc 2).
+        rc, said = p.run("tools/check-public", "--terms", "no-such-terms.txt")
+        assert rc == 2 and "cannot read terms file" in said, f"rc {rc}: {said}"
+        rc, said = p.run("tools/check-public", "no-such-file.md")
+        assert rc == 2 and "cannot read no-such-file.md" in said, f"rc {rc}: {said}"
+
+    # Whole repository with no path argument passes.
+    got = subprocess.run([sys.executable, "-B", str(ROOT / "tools/check-public")],
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60, check=False)
+    out = got.stdout.decode("utf-8")
+    same((got.returncode, out.startswith("check-public: ok [")), (0, True))
 
 
 def t_adapters_in_step() -> None:
@@ -471,7 +520,7 @@ def t_red_is_red() -> None:
 
 def t_help_and_version() -> None:
     with Place() as p:
-        for tool in ("my-ai-workflow", "tools/check-door"):
+        for tool in ("my-ai-workflow", "tools/check-door", "tools/check-public"):
             path = ROOT / tool
             build = hashlib.sha256(path.read_bytes()).hexdigest()[:12]
             same(p.run(str(path), "--version"), (0, f"{path.name} {VERSION} (build {build})\n"))
@@ -500,6 +549,8 @@ TESTS: list[tuple[str, Callable[[], None]]] = [
     ("roles: the five roles pass portable-set checks, and planted local paths or missing refs fail",
      t_roles_structure_and_portable_set),
     ("roles: each lesson stands in the role it belongs to", t_roles_lessons_placed),
+    ("check-public: planted host name, path, home path and mail refused without printing the term; whole repo passes",
+     t_check_public_refuses_planted_and_passes_repo),
     ("skeleton.py: unittest skips the test and says what it waits for", t_skeleton_skips),
     ("adapters: every rendered file matches SPEC.md and proof/scenarios.md", t_adapters_in_step),
     ("the runner: --list, --titles, a filter, and each wrong call", t_runner),
