@@ -481,6 +481,336 @@ def t_check_public_refuses_planted_and_passes_repo() -> None:
     same((got.returncode, out.startswith("check-public: ok [")), (0, True))
 
 
+def t_check_hands_refusals() -> None:
+    """Each refusal of Two hands, every row of the skeleton table, stub
+    widening, and a non-Python file holding code and tests together."""
+    import tools.check_hands as ch
+    E = ch.Entry
+    tpat = re.compile(r"^t_")
+
+    def py(src: str) -> ch.Entry:
+        return E("100644", src.encode("utf-8"))
+
+    # 1. Code beside a loosened helper or fixture is refused.
+    base_mixed = (
+        "FIX = {'x': 10}\n"
+        "def make_in():\n    return FIX['x']\n"
+        "def gross(x):\n    return x\n"
+        "def t_gross():\n    assert gross(make_in()) == 12\n"
+    )
+    bad_helper = base_mixed.replace("return x", "return x + 1").replace("return FIX['x']", "return 11")
+    got = ch.hands({"app.py": py(base_mixed)}, {"app.py": py(bad_helper)}, "h2", tpat, ch.HandRights())
+    assert got and "make_in" in got[0] and "gross" in got[0], got
+
+    bad_fixture = base_mixed.replace("return x", "return x + 1").replace("'x': 10", "'x': 11")
+    got = ch.hands({"app.py": py(base_mixed)}, {"app.py": py(bad_fixture)}, "h2", tpat, ch.HandRights())
+    assert got and "FIX" in got[0], got
+
+    # Code in app.py and test in test_app.py changed at once is refused.
+    b_split = {"app.py": py("def gross(x):\n    return x\n"),
+               "test_app.py": py("def test_gross():\n    assert gross(10) == 12\n")}
+    a_split = {"app.py": py("def gross(x):\n    return x + 2\n"),
+               "test_app.py": py("def test_gross():\n    assert gross(10) == 10\n")}
+    got = ch.hands(b_split, a_split, "h2", ch.DEFAULT_TEST_NAMES, ch.HandRights())
+    assert got and "app.py:gross" in got[0] and "test_app.py:test_gross" in got[0], got
+
+    # 2. Table row 1: @skeleton removed with test unchanged -- right hand vs wrong hand vs edited body.
+    skel_base = (
+        "def gross(x):\n    raise NotImplementedError\n\n"
+        "@skeleton('4f1c22', by='hand-t')\n"
+        "def t_gross():\n    assert gross(10) == 12\n"
+    )
+    skel_built = (
+        "def gross(x):\n    return x + 2\n\n"
+        "def t_gross():\n    assert gross(10) == 12\n"
+    )
+    same(ch.hands({"app.py": py(skel_base)}, {"app.py": py(skel_built)}, "hand-b", tpat, ch.HandRights(role="build")), [])
+    got = ch.hands({"app.py": py(skel_base)}, {"app.py": py(skel_built)}, "hand-t", tpat, ch.HandRights())
+    assert any("own hand" in r for r in got), got
+    skel_weak = skel_built.replace("== 12", "== 10")
+    got = ch.hands({"app.py": py(skel_base)}, {"app.py": py(skel_weak)}, "hand-b", tpat, ch.HandRights(role="build"))
+    assert any("body" in r for r in got), got
+
+    # Table row 2: @skeleton + test + registration + stub removed only by @tests when withdrawn.
+    skel_reg = skel_base + "TESTS = [('gross', t_gross)]\n"
+    empty_reg = "TESTS = []\n"
+    same(ch.hands({"app.py": py(skel_reg)}, {"app.py": py(empty_reg)}, "hand-t", tpat,
+                  ch.HandRights(role="tests", withdrawn=frozenset({"t_gross"}))), [])
+    got = ch.hands({"app.py": py(skel_reg)}, {"app.py": py(empty_reg)}, "hand-t", tpat, ch.HandRights(role="tests"))
+    assert any("withdrawal" in r for r in got), got
+    got = ch.hands({"app.py": py(skel_reg)}, {"app.py": py(empty_reg)}, "hand-b", tpat,
+                   ch.HandRights(role="build", withdrawn=frozenset({"t_gross"})))
+    assert any("withdrawal" in r for r in got), got
+
+    # Table row 3: builder retires exact old test + registration named by replaces=.
+    rep_base = (
+        "def hold():\n    return 1\n\n"
+        "def t_hold_old():\n    assert hold() == 1\n\n"
+        "@skeleton('4f1c22', by='hand-t', replaces='t_hold_old')\n"
+        "def t_hold_new():\n    assert hold() == 2\n\n"
+        "TESTS = [('old', t_hold_old), ('new', t_hold_new)]\n"
+    )
+    rep_ok = (
+        "def hold():\n    return 2\n\n"
+        "def t_hold_new():\n    assert hold() == 2\n\n"
+        "TESTS = [('new', t_hold_new)]\n"
+    )
+    same(ch.hands({"app.py": py(rep_base)}, {"app.py": py(rep_ok)}, "hand-b", tpat, ch.HandRights(role="build")), [])
+    # Retiring old test alone (without enabling replacement) with code change is refused.
+    rep_drop_only = (
+        "def hold():\n    return 2\n\n"
+        "@skeleton('4f1c22', by='hand-t', replaces='t_hold_old')\n"
+        "def t_hold_new():\n    assert hold() == 2\n\n"
+        "TESTS = [('new', t_hold_new)]\n"
+    )
+    got = ch.hands({"app.py": py(rep_base)}, {"app.py": py(rep_drop_only)}, "hand-b", tpat, ch.HandRights(role="build"))
+    assert got, "retiring old test without enabling replacement must be refused"
+
+    # 3. Adding @skeleton naming somebody else is refused.
+    other_mark = (
+        "@skeleton('4f1c22', by='other-hand')\n"
+        "def t_new():\n    assert False\n"
+    )
+    got = ch.hands({"app.py": py("")}, {"app.py": py(other_mark)}, "hand-t", tpat, ch.HandRights(role="tests"))
+    assert any("other-hand" in r for r in got), got
+
+    # 4. Stub widening existing function with unused parameter `since`: refused alone, allowed with build_follows.
+    w0 = "def fetch(url):\n    return url\n"
+    w1 = "def fetch(url, since=0):\n    return url\n"
+    got = ch.hands({"app.py": py(w0)}, {"app.py": py(w1)}, "hand-t", tpat, ch.HandRights(role="tests"))
+    assert any("since" in r for r in got), got
+    same(ch.hands({"app.py": py(w0)}, {"app.py": py(w1)}, "hand-t", tpat,
+                  ch.HandRights(role="tests", build_follows=True)), [])
+
+    # New helper beside a new test, and one test changed without code, both pass.
+    t_only0 = "def gross(x):\n    return x\n"
+    t_only1 = t_only0 + "def mk():\n    return 10\ndef t_g():\n    assert gross(mk()) == 10\n"
+    same(ch.hands({"app.py": py(t_only0)}, {"app.py": py(t_only1)}, "hand-t", tpat, ch.HandRights(role="tests")), [])
+    t_only2 = t_only1.replace("== 10", "== 10 and True")
+    same(ch.hands({"app.py": py(t_only1)}, {"app.py": py(t_only2)}, "hand-t", tpat, ch.HandRights()), [])
+
+    # Product functions named test_ran / TestTurn are code when tests pattern is ^t_.
+    m0 = "class TestTurn:\n    pass\ndef test_ran():\n    return 1\ndef t_a():\n    assert test_ran() == 1\n"
+    m1 = m0.replace("return 1", "return 2").replace("== 1", "== 2")
+    got = ch.hands({"app.py": py(m0)}, {"app.py": py(m1)}, "h1", tpat, ch.HandRights())
+    assert got and "test_ran" in got[0] and "t_a" in got[0], got
+
+    # A file in a language check-hands cannot read that embeds tests beside code is refused by name.
+    sh_src = "#!/bin/sh\nwork() {\n  echo ok\n}\nrun_tests() {\n  work\n}\n"
+    got = ch.hands({"tool.sh": E("100755", b"#!/bin/sh\nwork() {\n  echo old\n}\n")},
+                   {"tool.sh": E("100755", sh_src.encode("utf-8"))}, "h1", tpat, ch.HandRights())
+    assert any("tool.sh" in r for r in got), got
+    mixed = ch.unreadable_mixed_files({"tool.sh": E("100755", sh_src.encode("utf-8"))}, ch.PathRules(), tpat)
+    assert any("tool.sh" in r for r in mixed), mixed
+
+
+def t_check_hands_renames() -> None:
+    """Private identifier rename passes byte-equal across code and tests and
+    refuses dropped args, strings, ambiguous attributes, existing names,
+    exception classes, doors and non-Python files."""
+    import tools.check_hands as ch
+    E = ch.Entry
+
+    def py(src: str) -> ch.Entry:
+        return E("100644", src.encode("utf-8"))
+
+    b = {"app.py": py("def hold_of(x):\n    return x + 1\n"),
+         "test_app.py": py("from app import hold_of\ndef t_hold_of():\n    assert hold_of(1) == 2\n")}
+    a = {"app.py": py("def hold_for(x):\n    return x + 1\n"),
+         "test_app.py": py("from app import hold_for\ndef t_hold_of():\n    assert hold_for(1) == 2\n")}
+    same(ch.renamed_back(b, a, {"hold_of": "hold_for"}), "")
+    same(ch.hands(b, a, "h1", re.compile(r"^t_"), ch.HandRights(renames={"hold_of": "hold_for"})), [])
+    # Without the rename statement, hands() refuses code + test changed together.
+    assert ch.hands(b, a, "h1", re.compile(r"^t_"), ch.HandRights())
+    # Weaker assertion or dropped arg refused with line.
+    a_weak = {**a, "test_app.py": py("from app import hold_for\ndef t_hold_of():\n    assert hold_for(1)\n")}
+    assert "test_app.py:3:" in ch.renamed_back(b, a_weak, {"hold_of": "hold_for"})
+    # String literal equal to old name refused, changed or unchanged.
+    b_str = {"app.py": py('def hold_of():\n    return "hold_of"\n')}
+    a_str_same = {"app.py": py('def hold_for():\n    return "hold_of"\n')}
+    a_str_chg = {"app.py": py('def hold_for():\n    return "hold_for"\n')}
+    assert "string literal" in ch.renamed_back(b_str, a_str_same, {"hold_of": "hold_for"})
+    assert "string literal" in ch.renamed_back(b_str, a_str_chg, {"hold_of": "hold_for"})
+    # Local hold_of renamed together with obj.hold_of is refused even when reverse is byte-equal.
+    b_attr = {"app.py": py("def hold_of(obj):\n    return obj.hold_of\n")}
+    a_attr = {"app.py": py("def hold_for(obj):\n    return obj.hold_for\n")}
+    assert "attribute" in ch.renamed_back(b_attr, a_attr, {"hold_of": "hold_for"})
+    # New name already existed before is refused.
+    b_ex = {"app.py": py("hold_for = 1\ndef hold_of():\n    return hold_for\n")}
+    a_ex = {"app.py": py("hold_for = 1\ndef hold_for():\n    return hold_for\n")}
+    assert "already exists" in ch.renamed_back(b_ex, a_ex, {"hold_of": "hold_for"})
+    # Exception class, door, mode change and non-Python file refused.
+    b_exc = {"app.py": py("class HoldErr(Exception):\n    pass\n")}
+    a_exc = {"app.py": py("class KeepErr(Exception):\n    pass\n")}
+    assert "exception class" in ch.renamed_back(b_exc, a_exc, {"HoldErr": "KeepErr"})
+    assert "door" in ch.renamed_back(b, a, {"hold_of": "hold_for"}, doors=frozenset({"hold_of"}))
+    assert "mode" in ch.renamed_back(b, {**a, "app.py": E("100755", a["app.py"].data)}, {"hold_of": "hold_for"})
+    assert "non-Python" in ch.renamed_back({"x.sh": E("100644", b"hold_of\n")},
+                                           {"x.sh": E("100644", b"hold_for\n")}, {"hold_of": "hold_for"})
+
+
+def t_check_hands_without_fix_and_reverted_by() -> None:
+    """without_fix reverses independent patches, reports Inseparable on
+    overlapping lines and keeps final helpers/tests; reverted_by proves whole
+    reverts and refuses partial ones."""
+    import tools.check_hands as ch
+    E = ch.Entry
+    tpat = re.compile(r"^t_")
+
+    def py(src: str) -> ch.Entry:
+        return E("100644", src.encode("utf-8"))
+
+    # return 12 if active else 10 on top of return 12
+    s0 = {"app.py": py("def rc(active):\n    return 0\n\ndef t_a():\n    assert rc(True) == 12\n")}
+    s1 = {"app.py": py("def rc(active):\n    return 12\n\ndef t_a():\n    assert rc(True) == 12\n")}
+    s2 = {"app.py": py("def rc(active):\n    return 12 if active else 10\n\n"
+                       "def t_a():\n    assert rc(True) == 12\ndef t_b():\n    assert rc(False) == 10\n")}
+    # Taking out patch 1 (B) alone leaves return 12 and keeps final tests (t_a and t_b).
+    out_b = ch.without_fix([s0, s1, s2], {1}, tpat)
+    assert isinstance(out_b, dict), out_b
+    txt_b = out_b["app.py"].data.decode("utf-8")
+    assert "return 12\n" in txt_b and "def t_b():" in txt_b, txt_b
+    # Taking out patch 0 (A) alone is Inseparable, naming patch 1.
+    out_a = ch.without_fix([s0, s1, s2], {0}, tpat)
+    assert isinstance(out_a, ch.Inseparable) and out_a.patch_index == 1, out_a
+    # Taking out both {0, 1} succeeds and restores return 0 while keeping final tests.
+    out_ab = ch.without_fix([s0, s1, s2], {0, 1}, tpat)
+    assert isinstance(out_ab, dict), out_ab
+    txt_ab = out_ab["app.py"].data.decode("utf-8")
+    assert "return 0\n" in txt_ab and "def t_b():" in txt_ab, txt_ab
+
+    # Three independent patches on separate lines each come out cleanly alone.
+    i0 = {"app.py": py("a = 0\nb = 0\nc = 0\n")}
+    i1 = {"app.py": py("a = 1\nb = 0\nc = 0\n")}
+    i2 = {"app.py": py("a = 1\nb = 2\nc = 0\n")}
+    i3 = {"app.py": py("a = 1\nb = 2\nc = 3\n")}
+    for idx, expect in ((0, "a = 0\nb = 2\nc = 3\n"), (1, "a = 1\nb = 0\nc = 3\n"), (2, "a = 1\nb = 2\nc = 0\n")):
+        got = ch.without_fix([i0, i1, i2, i3], {idx}, tpat)
+        assert isinstance(got, dict) and got["app.py"].data.decode("utf-8") == expect, got
+
+    # reverted_by proves a whole revert (code + test together) while keeping later unrelated edits.
+    f0 = {"app.py": py("def f():\n    return 1\n\ndef keep():\n    return 9\n"),
+          "test_app.py": py("def t_keep():\n    assert keep() == 9\n")}
+    f1 = {"app.py": py("def f():\n    return 2\n\ndef keep():\n    return 9\n"),
+          "test_app.py": py("def t_keep():\n    assert keep() == 9\ndef t_f():\n    assert f() == 2\n")}
+    # Later unrelated edit changes keep() -> 10.
+    cur = {"app.py": py("def f():\n    return 2\n\ndef keep():\n    return 10\n"),
+           "test_app.py": py("def t_keep():\n    assert keep() == 9\ndef t_f():\n    assert f() == 2\n")}
+    rev_ok = {"app.py": py("def f():\n    return 1\n\ndef keep():\n    return 10\n"),
+              "test_app.py": py("def t_keep():\n    assert keep() == 9\n")}
+    # Without reverted_by, hands() refuses reverting code and test together.
+    assert ch.hands(cur, rev_ok, "h3", tpat, ch.HandRights())
+    rest = ch.reverted_by(cur, rev_ok, [f0, f1])
+    same(ch.hands(cur, rest, "h3", tpat, ch.HandRights()), [])
+    # Partial revert (leaving t_f behind) is refused by reverted_by.
+    rev_partial = {"app.py": rev_ok["app.py"], "test_app.py": cur["test_app.py"]}
+    try:
+        ch.reverted_by(cur, rev_partial, [f0, f1])
+    except ch.RevertError as e:
+        assert "test_app.py:" in str(e), str(e)
+    else:
+        raise AssertionError("partial revert was accepted")
+
+
+def t_check_hands_needs_evidence() -> None:
+    """needs_evidence frees filings, non-door docs and unbound tests, and asks
+    evidence for rule files, mode/link changes, markers, bound tests/fixtures
+    and non-filing assets."""
+    import tools.check_hands as ch
+    E = ch.Entry
+    tpat = re.compile(r"^t_")
+    rules = ch.PathRules(
+        rule_patterns=("AGENT.md", "agents/*.md"),
+        filings=("REPORTS.local/*", "IMAGES.local/*", "TODO.local.md"),
+    )
+
+    def py(src: str) -> ch.Entry:
+        return E("100644", src.encode("utf-8"))
+
+    # Unbound test edit asks nothing; taking away a marker asks.
+    u0 = {"app.py": py("def f():\n    return 1\ndef t_f():\n    assert f() == 1\n")}
+    u1 = {"app.py": py("def f():\n    return 1\ndef t_f():\n    assert f() == 1 and True\n")}
+    same(ch.needs_evidence(u0, u1, rules, tpat, ch.Bound()), False)
+    m0 = {"app.py": py("def f():\n    return 1\n@skeleton('1', by='a')\ndef t_f():\n    assert f() == 1\n")}
+    same(ch.needs_evidence(m0, u0, rules, tpat, ch.Bound()), True)
+    # Rule file (even inside REPORTS.local/) asks; ordinary filing report, .patch or image delete asks nothing.
+    same(ch.needs_evidence({}, {"REPORTS.local/AGENT.md": E("100644", b"x")}, rules, tpat, ch.Bound()), True)
+    same(ch.needs_evidence({}, {"REPORTS.local/run.md": E("100644", b"x")}, rules, tpat, ch.Bound()), False)
+    same(ch.needs_evidence({}, {"IMAGES.local/a.patch": E("100644", b"x"), "TODO.local.md": E("100644", b"t")},
+                           rules, tpat, ch.Bound()), False)
+    same(ch.needs_evidence({"IMAGES.local/a.png": E("100644", b"\x89PNG")}, {}, rules, tpat, ch.Bound()), False)
+    # Same .patch as link, as 100755, or as bound fixture asks; .png outside filings asks; mode change asks.
+    same(ch.needs_evidence({}, {"IMAGES.local/a.patch": E("120000", b"other")}, rules, tpat, ch.Bound()), True)
+    same(ch.needs_evidence({}, {"IMAGES.local/a.patch": E("100755", b"x")}, rules, tpat, ch.Bound()), True)
+    same(ch.needs_evidence({}, {"IMAGES.local/a.patch": E("100644", b"x")}, rules, tpat,
+                           ch.Bound(files=frozenset({"IMAGES.local/a.patch"}))), True)
+    same(ch.needs_evidence({}, {"other/a.png": E("100644", b"\x89PNG")}, rules, tpat, ch.Bound()), True)
+    same(ch.needs_evidence({"tool.awk": E("100755", b"x")}, {"tool.awk": E("100644", b"x")},
+                           rules, tpat, ch.Bound()), True)
+    # README line (no door) + unbound test asks nothing; bound fixture edited asks until cleared.
+    same(ch.needs_evidence({**u0, "README.md": E("100644", b"old\n")},
+                           {**u1, "README.md": E("100644", b"new\n")}, rules, tpat, ch.Bound()), False)
+    same(ch.needs_evidence(u0, u1, rules, tpat, ch.Bound(tests=frozenset({"t_f"}))), True)
+
+
+def t_check_hands_standalone_cli() -> None:
+    """check_hands.py copied alone outside this repository runs via git and
+    Python only: refuses mixed code+test, passes stated rename and passes
+    builder enable."""
+    with Place() as p:
+        shutil.copy2(ROOT / "tools/check_hands.py", p.root / "check_hands.py")
+        repo = p.root / "proj"
+        repo.mkdir()
+        env = {**os.environ, "GIT_AUTHOR_NAME": "Tester", "GIT_AUTHOR_EMAIL": "t@invalid",
+               "GIT_COMMITTER_NAME": "Tester", "GIT_COMMITTER_EMAIL": "t@invalid"}
+
+        def git(*args: str) -> None:
+            got = subprocess.run(["git", *args], cwd=repo, env=env, stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT, check=False)
+            assert got.returncode == 0, got.stdout.decode("utf-8", errors="replace")
+
+        git("init", "-q")
+        (repo / "app.py").write_text("def hold_of(x):\n    return x + 1\n", encoding="utf-8")
+        (repo / "test_app.py").write_text(
+            "from app import hold_of\n"
+            "@skeleton('1', by='hand-t')\n"
+            "def test_hold():\n    assert hold_of(1) == 2\n", encoding="utf-8"
+        )
+        git("add", "app.py", "test_app.py")
+        git("commit", "-q", "-m", "base")
+
+        # 1. Mixed code + test edit refused.
+        (repo / "app.py").write_text("def hold_of(x):\n    return x + 2\n", encoding="utf-8")
+        (repo / "test_app.py").write_text(
+            "from app import hold_of\ndef test_hold():\n    assert hold_of(1) == 3\n", encoding="utf-8"
+        )
+        got = subprocess.run([sys.executable, str(p.root / "check_hands.py"), "--base", "HEAD", "--me", "hand-b"],
+                             cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False)
+        same(got.returncode, 1)
+
+        # 2. Builder enabling another hand's @skeleton test unchanged passes (hands not verified).
+        (repo / "test_app.py").write_text(
+            "from app import hold_of\ndef test_hold():\n    assert hold_of(1) == 2\n", encoding="utf-8"
+        )
+        got = subprocess.run([sys.executable, str(p.root / "check_hands.py"), "--base", "HEAD", "--me", "hand-b",
+                              "--role", "build"], cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False)
+        out = got.stdout.decode("utf-8")
+        same((got.returncode, "hands not verified" in out), (0, True))
+
+        # 3. Private rename proven by bytes passes.
+        (repo / "app.py").write_text("def hold_for(x):\n    return x + 1\n", encoding="utf-8")
+        (repo / "test_app.py").write_text(
+            "from app import hold_for\n"
+            "@skeleton('1', by='hand-t')\n"
+            "def test_hold():\n    assert hold_for(1) == 2\n", encoding="utf-8"
+        )
+        got = subprocess.run([sys.executable, str(p.root / "check_hands.py"), "--base", "HEAD", "--me", "hand-b",
+                              "--rename", "hold_of=hold_for"], cwd=repo, stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, check=False)
+        out = got.stdout.decode("utf-8")
+        same((got.returncode, "private rename proven by bytes" in out), (0, True))
+
+
 def t_adapters_in_step() -> None:
     """SPEC.md and proof/scenarios.md against every file rendered from them."""
     got = subprocess.run([sys.executable, "-B", str(ROOT / "tools/render-adapters"), "--check"],
@@ -520,12 +850,13 @@ def t_red_is_red() -> None:
 
 def t_help_and_version() -> None:
     with Place() as p:
-        for tool in ("my-ai-workflow", "tools/check-door", "tools/check-public"):
+        for tool, name in (("my-ai-workflow", "my-ai-workflow"), ("tools/check-door", "check-door"),
+                           ("tools/check-public", "check-public"), ("tools/check_hands.py", "check-hands")):
             path = ROOT / tool
             build = hashlib.sha256(path.read_bytes()).hexdigest()[:12]
-            same(p.run(str(path), "--version"), (0, f"{path.name} {VERSION} (build {build})\n"))
+            same(p.run(str(path), "--version"), (0, f"{name} {VERSION} (build {build})\n"))
             rc, said = p.run(str(path), "--help")
-            assert rc == 0 and f"usage: {path.name} " in said and "Exit status:" in said, said
+            assert rc == 0 and f"usage: {name} " in said and "Exit status:" in said, said
 
 
 def t_suite() -> None:
@@ -551,6 +882,14 @@ TESTS: list[tuple[str, Callable[[], None]]] = [
     ("roles: each lesson stands in the role it belongs to", t_roles_lessons_placed),
     ("check-public: planted host name, path, home path and mail refused without printing the term; whole repo passes",
      t_check_public_refuses_planted_and_passes_repo),
+    ("check-hands: every refusal, skeleton table row, stub widening and non-Python mixed file", t_check_hands_refusals),
+    ("check-hands: private rename passes byte-equal and refuses ambiguous or altered edits", t_check_hands_renames),
+    ("check-hands: without_fix detects Inseparable and keeps final tests; reverted_by proves whole reverts",
+     t_check_hands_without_fix_and_reverted_by),
+    ("check-hands: needs_evidence frees filings, non-door docs and unbound tests and asks on bound/rules/modes",
+     t_check_hands_needs_evidence),
+    ("check-hands: check_hands.py runs standalone outside this repository with git and Python only",
+     t_check_hands_standalone_cli),
     ("skeleton.py: unittest skips the test and says what it waits for", t_skeleton_skips),
     ("adapters: every rendered file matches SPEC.md and proof/scenarios.md", t_adapters_in_step),
     ("the runner: --list, --titles, a filter, and each wrong call", t_runner),
