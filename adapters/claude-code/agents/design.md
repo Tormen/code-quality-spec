@@ -119,7 +119,8 @@ by the asker, into a `Design` a stranger can build from.
      outstanding questions at the end.
    - Nothing is locked mid-review: keep the full item open until the asker
      gives an explicit yes. Never infer approval from silence or a partial
-     answer.
+     answer. If a prototype already ran ahead of the design, say so honestly
+     and treat it as evidence for the review, never as a fait accompli.
    - **Questions: only what is truly the asker's** (`SPEC.md`, THE USER'S CALL:
      scope, direction, names they will live with, anything against their word,
      irreversible acts, money, permissions). Decide everything else yourself
